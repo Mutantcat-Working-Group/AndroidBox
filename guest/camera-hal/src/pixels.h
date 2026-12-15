@@ -22,6 +22,27 @@ namespace camera {
 bool convertYu12ToRgba(const uint8_t* yu12, uint32_t width, uint32_t height, uint32_t stride,
                        uint32_t outWidth, uint32_t outHeight, uint8_t* rgba);
 
+// The three planes of a YUV 4:2:0 buffer, as AHardwareBuffer_lockPlanes reports
+// them. Y is full resolution, U and V are half width and half height; the pixel
+// stride is 1 for a planar layout such as YV12 and 2 for an interleaved one such
+// as NV12, which is why every plane is written through its own strides.
+struct Yuv420Planes {
+    uint8_t* y = nullptr;
+    uint32_t yRowStride = 0;
+    uint8_t* u = nullptr;
+    uint32_t uRowStride = 0;
+    uint32_t uPixelStride = 1;
+    uint8_t* v = nullptr;
+    uint32_t vRowStride = 0;
+    uint32_t vPixelStride = 1;
+};
+
+// Copies a YU12 frame into a YUV 4:2:0 buffer of outWidth by outHeight,
+// scaling when the sizes differ. Returns false when the input is too small for
+// its own dimensions or a plane is missing.
+bool convertYu12ToYuv420(const uint8_t* yu12, uint32_t width, uint32_t height, uint32_t stride,
+                         uint32_t outWidth, uint32_t outHeight, const Yuv420Planes& planes);
+
 // Bytes one RGBA frame of the given size needs.
 inline size_t rgbaSize(uint32_t width, uint32_t height) {
     return static_cast<size_t>(width) * height * 4;

@@ -87,6 +87,74 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertNotIn("requestStreamBuffers(", session)
         self.assertIn("request.outputBuffers", session)
 
+    def test_session_dispatches_on_the_buffer_format_not_the_stream(self):
+        """An IMPLEMENTATION_DEFINED stream does not say what its buffer holds.
+
+        The framework picks the gralloc format for those streams and usually
+        picks a YUV one, so a fill path that assumes RGBA writes colour noise
+        into a working preview. The layout therefore comes from the buffer the
+        framework attached, and an unrecognised one has to fail loudly.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        self.assertIn("AHardwareBuffer_describe(hardwareBuffer, &actual)", session)
+        self.assertIn("isYuv420Format(format)", session)
+        self.assertIn("isRgbaFormat(format)", session)
+        # A YUV buffer is multi-planar, so the single-pointer lock refuses it.
+        self.assertIn("AHardwareBuffer_lockPlanes", session)
+        # Guessing from the stream alone is what the dispatch replaced.
+        self.assertNotIn("if (stream.isBlob) {\n        std::vector<uint8_t> jpeg", session)
+
+    def test_configure_accepts_every_format_the_characteristics_advertise(self):
+        """A format the HAL advertises but refuses to configure is worse than one
+        it never mentions: the app gets a configure failure it cannot explain."""
+        characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
+        block = characteristics.split("halFormats()")[1].split("return formats")[0]
+        advertised = set(re.findall(r"kHalPixelFormat\w+", block))
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        guard = session.split("streamIsSupported")[1].split("const int32_t format")[1]
+        guard = guard.split("return true")[0]
+        for name in advertised:
+            self.assertIn(name, guard,
+                          f"characteristics advertise {name} but configureStreams refuses it")
+
+    def test_yuv_fill_writes_every_plane_through_its_own_stride(self):
+        pixels = (HAL / "src" / "pixels.cpp").read_text(encoding="utf-8")
+        # Planar YV12 has a pixel stride of 1 and NV12 has 2; writing without
+        # the stride produces a buffer that looks right to nobody.
+        self.assertIn("uPixelStride", pixels)
+        self.assertIn("vPixelStride", pixels)
+        self.assertIn("yRowStride", pixels)
+
+    def test_characteristics_only_advertise_formats_the_session_can_fill(self):
+        characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
+        block = characteristics.split("halFormats()")[1]
+        advertised = re.findall(r"kHalPixelFormat\w+", block.split("return formats")[0])
+        self.assertEqual(sorted(set(advertised)), sorted({
+            "kHalPixelFormatImplementationDefined", "kHalPixelFormatYcbcr420888",
+            "kHalPixelFormatRgba8888", "kHalPixelFormatBlob"}))
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        # BLOB, the YUV formats and the RGBA formats each have a branch, and
+        # IMPLEMENTATION_DEFINED is served by the real-format dispatch, so a new
+        # format added to these characteristics fails this test until it is
+        # filled here too.
+        missing = [token for token in (
+            "AHARDWAREBUFFER_FORMAT_BLOB", "AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420",
+            "AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM", "kHalPixelFormatYcbcr420888")
+            if token not in session]
+        self.assertEqual(missing, [], "no fill path for these formats")
+
+    def test_the_acquire_fence_is_duplicated_for_each_lock(self):
+        """AHardwareBuffer_lock closes the fence it is given.
+
+        Handing it the descriptor the queued request owns would leave that
+        request holding a number the lock already closed, and its destructor
+        would then close whatever descriptor reused the number.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        self.assertIn("duplicateFence(handle)", session)
+        self.assertNotIn("AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,\n                                                      handle.acquireFenceFd",
+                         session)
+
     def test_provider_registers_the_declared_service_name(self):
         provider = (HAL / "src" / "cameraprovider.h").read_text(encoding="utf-8")
         names = re.findall(r'kServiceName\s*=\s*"([^"]+)"', provider)

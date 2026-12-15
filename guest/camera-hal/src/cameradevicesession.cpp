@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 
 #include <aidl/android/hardware/camera/common/Status.h>
@@ -37,6 +38,37 @@ namespace androidbox {
 namespace camera {
 
 namespace {
+
+// HAL_PIXEL_FORMAT_YCbCr_420_888, the flexible YUV format camera apps ask for.
+// Gralloc may back it with its own YV12 constant, so both are recognised when
+// the layout of a locked buffer is decided.
+constexpr int32_t kHalPixelFormatYcbcr420888 = 35;
+// HAL_PIXEL_FORMAT_YV12 lives in the graphics HAL, not in the NDK's
+// AHardwareBuffer list, so its value is spelled out here.
+constexpr uint32_t kHalPixelFormatYv12 = 0x32315659u;
+
+// The format to describe a buffer with before it is adopted. Only used as a
+// hint: AHardwareBuffer_describe() reports what the framework actually
+// allocated, and that is what the fill path dispatches on.
+uint32_t streamAHardwareBufferFormat(bool isBlob, int32_t format) {
+    if (isBlob) {
+        return AHARDWAREBUFFER_FORMAT_BLOB;
+    }
+    if (format == kHalPixelFormatYcbcr420888) {
+        return AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420;
+    }
+    return AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+}
+
+bool isYuv420Format(uint32_t format) {
+    return format == AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420 || format == kHalPixelFormatYv12;
+}
+
+bool isRgbaFormat(uint32_t format) {
+    return format == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM ||
+           format == AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM ||
+           format == AHARDWAREBUFFER_FORMAT_R8G8B8_UNORM;
+}
 
 constexpr const char* kLogTag = "androidbox-camera";
 
@@ -266,8 +298,12 @@ bool CameraDeviceSession::streamIsSupported(
         return false;
     }
     const int32_t format = static_cast<int32_t>(stream.format);
+    // The static characteristics advertise exactly these formats, so a stream of
+    // any other format is refused here; the fill path knows how to write all of
+    // them (see fillStreamBuffer, which dispatches on the format of the buffer
+    // the framework actually allocated).
     if (format != kHalPixelFormatRgba8888 && format != kHalPixelFormatBlob &&
-        format != kHalPixelFormatImplementationDefined) {
+        format != kHalPixelFormatImplementationDefined && format != kHalPixelFormatYcbcr420888) {
         return false;
     }
     for (const CameraSize& size : supportedSizes()) {
@@ -503,6 +539,30 @@ const CameraDeviceSession::Stream* CameraDeviceSession::findStream(int32_t id) c
     return nullptr;
 }
 
+int CameraDeviceSession::duplicateFence(const CachedBuffer& handle) const {
+    if (handle.acquireFenceFd < 0) {
+        return -1;
+    }
+    return ::dup(handle.acquireFenceFd);
+}
+
+bool CameraDeviceSession::lockBuffer(AHardwareBuffer* buffer, int fence, void** mapped) const {
+    *mapped = nullptr;
+    const int locked = AHardwareBuffer_lock(buffer, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, fence,
+                                            nullptr, mapped);
+    if (locked == 0 && *mapped != nullptr) {
+        return true;
+    }
+    // A lock that refuses the buffer never takes the fence over, so the
+    // duplicate has to be closed here or it leaks one descriptor per frame.
+    if (fence >= 0) {
+        ::close(fence);
+    }
+    __android_log_print(ANDROID_LOG_ERROR, kLogTag, "cannot lock a graphics buffer: %d", locked);
+    *mapped = nullptr;
+    return false;
+}
+
 bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuffer& handle,
                                            const FrameSource::Frame& frame,
                                            size_t* bytesWritten) {
@@ -512,15 +572,16 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
         return false;
     }
     AHardwareBuffer* hardwareBuffer = nullptr;
-    // The descriptor the platform library builds its GraphicBuffer from. The
-    // framework's own stream configuration is the source of the size and
-    // format, so the request's handle and this description agree.
+    // The descriptor the platform library builds its GraphicBuffer from. For
+    // DLB / generic handles the metadata the framework attached wins over this
+    // description, which is why the real format is read back with
+    // AHardwareBuffer_describe() below rather than trusted from here.
     AHardwareBuffer_Desc description = {};
     description.width = static_cast<uint32_t>(stream.width);
     description.height = static_cast<uint32_t>(stream.height);
     description.layers = 1;
-    description.format = stream.isBlob ? AHARDWAREBUFFER_FORMAT_BLOB
-                                       : AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    description.format = streamAHardwareBufferFormat(stream.isBlob,
+                                                     static_cast<int32_t>(stream.format));
     description.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
                         AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
     description.stride = stream.isBlob ? 0 : static_cast<uint32_t>(stream.width);
@@ -540,59 +601,111 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
     bool ok = false;
     AHardwareBuffer_Desc actual = {};
     AHardwareBuffer_describe(hardwareBuffer, &actual);
-    const uint64_t lockUsage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
-    void* mapped = nullptr;
-    // AHardwareBuffer_lock takes the acquire fence over, so the descriptor is
-    // passed on rather than duplicated again.
-    const int locked =
-            AHardwareBuffer_lock(hardwareBuffer, lockUsage, handle.acquireFenceFd, nullptr, &mapped);
-    if (locked != 0 || mapped == nullptr) {
-        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "cannot lock a graphics buffer: %d",
-                            locked);
-        AHardwareBuffer_release(hardwareBuffer);
-        return false;
-    }
-    description = actual;
+    const uint32_t width = static_cast<uint32_t>(stream.width);
+    const uint32_t height = static_cast<uint32_t>(stream.height);
 
-    if (stream.isBlob) {
+    // An IMPLEMENTATION_DEFINED stream says nothing about its layout: the
+    // framework picks the gralloc format, and for a CPU-filled camera stream
+    // that is usually a YUV one. Writing RGBA into a YUV buffer is what turns a
+    // working preview into colour noise, so the layout comes from the buffer
+    // itself and anything unexpected fails loudly instead of being written.
+    //
+    // A handle that carries no format metadata describes as 0; the stream's own
+    // declaration is the only thing left to go on then, and it is the right
+    // answer for every stream whose format is not IMPLEMENTATION_DEFINED.
+    const uint32_t format = actual.format != 0
+            ? actual.format
+            : streamAHardwareBufferFormat(stream.isBlob, static_cast<int32_t>(stream.format));
+    if (actual.format == 0) {
+        __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                            "the buffer of stream %d has no format metadata; filling it as 0x%x",
+                            stream.id, format);
+    }
+
+    if (stream.isBlob || format == AHARDWAREBUFFER_FORMAT_BLOB) {
         std::vector<uint8_t> jpeg =
                 encodeJpegYu12(frame.planes.data(), frame.width, frame.height, frame.width, 90);
         // The framework sizes BLOB buffers from ANDROID_JPEG_MAX_SIZE, so there
         // is always room; the check is only a guard against a broken image.
         const size_t capacity = stream.bufferSize > 0
                 ? static_cast<size_t>(stream.bufferSize)
-                : static_cast<size_t>(description.height) * description.stride;
-        if (!jpeg.empty() && jpeg.size() <= capacity) {
+                : static_cast<size_t>(actual.height) * actual.stride;
+        void* mapped = nullptr;
+        if (!jpeg.empty() && jpeg.size() <= capacity &&
+            lockBuffer(hardwareBuffer, duplicateFence(handle), &mapped)) {
             memcpy(mapped, jpeg.data(), jpeg.size());
             *bytesWritten = jpeg.size();
             ok = true;
-        } else {
+        } else if (jpeg.size() > capacity) {
             __android_log_print(ANDROID_LOG_ERROR, kLogTag,
                                 "the encoded frame (%zu bytes) does not fit the %zu byte buffer",
                                 jpeg.size(), capacity);
         }
-    } else {
-        const uint32_t width = static_cast<uint32_t>(stream.width);
-        const uint32_t height = static_cast<uint32_t>(stream.height);
-        std::vector<uint8_t> rgba(rgbaSize(width, height));
-        if (convertYu12ToRgba(frame.planes.data(), frame.width, frame.height, frame.width,
-                                      width, height, rgba.data())) {
-            // Gralloc rows are padded; copy row by row.
-            // description.stride is in pixels, and a mapped RGBA row is four
-            // bytes per pixel wide.
-            const uint32_t rowBytes = width * 4;
-            const size_t strideBytes = static_cast<size_t>(description.stride) * 4;
-            auto* destination = static_cast<uint8_t*>(mapped);
-            for (uint32_t row = 0; row < height; ++row) {
-                memcpy(destination + static_cast<size_t>(row) * strideBytes,
-                       rgba.data() + static_cast<size_t>(row) * rowBytes, rowBytes);
+    } else if (isYuv420Format(format)) {
+        AHardwareBuffer_Planes planes = {};
+        // Multi-planar buffers - which is every YUV one - need the plane
+        // variant of the lock; AHardwareBuffer_lock refuses them.
+        const int fence = duplicateFence(handle);
+        const int locked = AHardwareBuffer_lockPlanes(
+                hardwareBuffer, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, fence, nullptr, &planes);
+        if (locked != 0 || planes.planeCount < 3) {
+            // Nothing took the fence over, so the duplicate is ours to close.
+            if (fence >= 0) {
+                ::close(fence);
             }
-            *bytesWritten = strideBytes * height;
-            ok = true;
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                "cannot lock the %u plane graphics buffer of stream %d: %d",
+                                planes.planeCount, stream.id, locked);
+        } else {
+            Yuv420Planes destination;
+            destination.y = static_cast<uint8_t*>(planes.planes[0].data);
+            destination.yRowStride = planes.planes[0].rowStride;
+            destination.u = static_cast<uint8_t*>(planes.planes[1].data);
+            destination.uRowStride = planes.planes[1].rowStride;
+            destination.uPixelStride = planes.planes[1].pixelStride;
+            destination.v = static_cast<uint8_t*>(planes.planes[2].data);
+            destination.vRowStride = planes.planes[2].rowStride;
+            destination.vPixelStride = planes.planes[2].pixelStride;
+            if (convertYu12ToYuv420(frame.planes.data(), frame.width, frame.height, frame.width,
+                                    width, height, destination)) {
+                *bytesWritten = static_cast<size_t>(planes.planes[0].rowStride) * height +
+                                static_cast<size_t>(planes.planes[1].rowStride) * height / 2 +
+                                static_cast<size_t>(planes.planes[2].rowStride) * height / 2;
+                ok = true;
+            }
+            AHardwareBuffer_unlock(hardwareBuffer, nullptr);
         }
+    } else if (isRgbaFormat(format)) {
+        void* mapped = nullptr;
+        if (lockBuffer(hardwareBuffer, duplicateFence(handle), &mapped)) {
+            std::vector<uint8_t> rgba(rgbaSize(width, height));
+            if (convertYu12ToRgba(frame.planes.data(), frame.width, frame.height, frame.width,
+                                  width, height, rgba.data())) {
+                // Gralloc rows are padded; copy row by row. actual.stride is in
+                // pixels, and a mapped RGBA row is four bytes per pixel wide.
+                const uint32_t rowBytes = width * 4;
+                const size_t strideBytes = static_cast<size_t>(actual.stride) * 4;
+                auto* seed = static_cast<uint8_t*>(mapped);
+                for (uint32_t row = 0; row < height; ++row) {
+                    memcpy(seed + static_cast<size_t>(row) * strideBytes,
+                           rgba.data() + static_cast<size_t>(row) * rowBytes, rowBytes);
+                }
+                *bytesWritten = strideBytes * height;
+                ok = true;
+            }
+            AHardwareBuffer_unlock(hardwareBuffer, nullptr);
+        }
+    } else {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                            "stream %d was given a 0x%x buffer, which this provider cannot fill",
+                            stream.id, format);
     }
 
-    AHardwareBuffer_unlock(hardwareBuffer, nullptr);
+    if (!ok) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                            "stream %d (format 0x%x, %dx%d) was left empty", stream.id, format,
+                            width, height);
+    }
     // createFromHandle returned a buffer with a reference of its own.
     AHardwareBuffer_release(hardwareBuffer);
     return ok;

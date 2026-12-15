@@ -17,6 +17,8 @@
 #ifndef ANDROIDBOX_CAMERA_DEVICE_SESSION_H
 #define ANDROIDBOX_CAMERA_DEVICE_SESSION_H
 
+#include <android/hardware_buffer.h>
+
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -136,6 +138,11 @@ private:
     void deliverFrame(const FrameSource::Frame& frame, PendingRequest& request);
     bool fillStreamBuffer(const Stream& stream, const CachedBuffer& handle,
                           const FrameSource::Frame& frame, size_t* bytesWritten);
+    // A lock call takes ownership of the fence it is given and closes it, so it
+    // is handed a duplicate; ours stays valid for the rest of the request and
+    // is closed exactly once, by ~CachedBuffer.
+    int duplicateFence(const CachedBuffer& handle) const;
+    bool lockBuffer(AHardwareBuffer* buffer, int fence, void** mapped) const;
     void reportBufferError(const PendingRequest& request, int32_t streamId);
     void reportRequestError(const PendingRequest& request, int32_t streamId);
 

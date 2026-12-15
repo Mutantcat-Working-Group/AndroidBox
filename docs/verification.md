@@ -1040,3 +1040,45 @@ suite and `ruff` pass, and the buffer-path contract is pinned by
 `tests/test_camera_hal.py`. **The end-to-end behaviour in a live guest is not yet
 measured for this build**; that now happens by installing a CI package and
 looking at a camera app, rather than by booting a scratch VM on the build host.
+
+## The Camera HAL Fill Path Follows the Buffer, Not the Stream (2026-12-16)
+
+The entry above put the session on the framework's attached buffers. Reading the
+fill path against what the framework allocates turned up three defects that would
+have survived that fix and shown up as a broken picture rather than a missing one.
+
+1. Every non-BLOB stream was filled as if its buffer were RGBA8888. An
+   IMPLEMENTATION_DEFINED stream - which is what the framework uses for a preview
+   surface - does not say what its buffer holds; the framework picks the gralloc
+   format, and for a camera stream that is usually YUV. Writing an RGBA image into
+   a YUV buffer produces colour noise, and no amount of correct buffer plumbing
+   makes that preview work. The fill path now reads the layout from the buffer
+   itself with `AHardwareBuffer_describe()` and dispatches on it: BLOB becomes
+   JPEG, YUV 4:2:0 (both `AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420` and gralloc's YV12)
+   is written plane by plane through `AHardwareBuffer_lockPlanes`, RGBA keeps the
+   existing row-wise copy, and anything else is refused with a log line naming the
+   format instead of being filled with the wrong layout.
+2. The static characteristics advertised `YCbCr_420_888` while
+   `streamIsSupported()` refused it, so an app that asked for the format the HAL
+   advertised got a configure failure. `convertYu12ToYuv420()` now writes all three
+   planes through the per-plane row and pixel strides the lock reports, so the
+   format is accepted and filled. A test holds the two lists together: every format
+   the characteristics advertise must be accepted by `streamIsSupported()`.
+3. Both lock calls were handed the fence the queued request owns.
+   `AHardwareBuffer_lock` and `AHardwareBuffer_lockPlanes` close the fence they are
+   given, so the request's own descriptor number was closed underneath it and the
+   request's destructor then closed whatever descriptor had reused the number. A
+   duplicate is handed to each lock instead, and a lock that refuses the buffer
+   closes its own duplicate.
+
+Two smaller guards came with it: a BLOB stream is filled as JPEG even if its
+buffer describes as something else (the stream's declared format is authoritative
+there), and a handle that carries no format metadata at all - it describes as
+format 0 - falls back to the stream's declared format and says so in the log,
+rather than leaving every buffer empty.
+
+Verification for this change is static and structural: the HAL builds warning-free
+under the NDK (`-Wsign-compare` warnings remain only in `jpeg.cpp`, as before), and
+`tests/test_camera_hal.py` pins the format contract in both directions. **The
+behaviour in a live guest is still unmeasured for this build**, as recorded in the
+entry above; it is being checked by installing a CI package.

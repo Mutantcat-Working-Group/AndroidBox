@@ -10,7 +10,7 @@ namespace {
 // values are the graphics HAL's, not Android's public constants.
 constexpr int32_t kHalPixelFormatBlob = 33;
 constexpr int32_t kHalPixelFormatImplementationDefined = 34;
-constexpr int32_t kHalPixelFormatYcrcb420888 = 35;
+constexpr int32_t kHalPixelFormatYcbcr420888 = 35;
 constexpr int32_t kHalPixelFormatRgba8888 = 1;
 
 const std::vector<CameraSize>& sizeList() {
@@ -26,7 +26,7 @@ const std::vector<CameraSize>& sizeList() {
 const std::vector<int32_t>& halFormats() {
     static const std::vector<int32_t> formats = {
         kHalPixelFormatImplementationDefined,
-        kHalPixelFormatYcrcb420888,
+        kHalPixelFormatYcbcr420888,
         kHalPixelFormatRgba8888,
         kHalPixelFormatBlob,
     };
