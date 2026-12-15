@@ -238,11 +238,17 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
     builder.addInt32(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, requestKeys,
                      sizeof(requestKeys) / sizeof(requestKeys[0]));
 
+    // Every tag the session puts in a CaptureResult belongs here. The framework
+    // checks each result entry against this list and rejects the whole result
+    // when one is missing from it, so a key the session writes but this array
+    // forgets loses every frame - with only a log line naming the tag.
     const int32_t resultKeys[] = {
         ANDROID_CONTROL_AE_MODE,
+        ANDROID_CONTROL_AE_STATE,
         ANDROID_CONTROL_AF_MODE,
         ANDROID_CONTROL_AF_STATE,
         ANDROID_CONTROL_AWB_MODE,
+        ANDROID_CONTROL_AWB_STATE,
         ANDROID_CONTROL_CAPTURE_INTENT,
         ANDROID_CONTROL_EFFECT_MODE,
         ANDROID_CONTROL_MODE,
@@ -250,6 +256,7 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
         ANDROID_CONTROL_VIDEO_STABILIZATION_MODE,
         ANDROID_JPEG_ORIENTATION,
         ANDROID_JPEG_QUALITY,
+        ANDROID_JPEG_SIZE,
         ANDROID_JPEG_THUMBNAIL_QUALITY,
         ANDROID_JPEG_THUMBNAIL_SIZE,
         ANDROID_SCALER_CROP_REGION,

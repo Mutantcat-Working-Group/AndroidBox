@@ -206,6 +206,33 @@ class CameraHalDeployTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertEqual(completed.stderr.strip(), "", "the converters must build warning-free")
 
+    def test_every_tag_the_session_writes_is_a_declared_result_key(self):
+        """The framework rejects a whole result for one undeclared tag.
+
+        Camera3 checks each CaptureResult entry against
+        ANDROID_REQUEST_AVAILABLE_RESULT_KEYS and drops the result when an entry
+        is not in it, so a key the session writes but the characteristics forget
+        loses every frame the HAL produces. The settings the session echoes back
+        land in the result too, so they are held to the same list.
+        """
+        characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
+
+        def array_items(name):
+            block = characteristics.split(f"const int32_t {name}[] = {{")[1]
+            return set(re.findall(r"(ANDROID_\w+)", block.split("};")[0]))
+
+        result_keys = array_items("resultKeys")
+        request_keys = array_items("requestKeys")
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        written = set(re.findall(r"metadata\.add\w+\((ANDROID_\w+)", session))
+        echo_block = session.split("echoKeys[]")[1].split("};")[0]
+        echoed = set(re.findall(r"(ANDROID_\w+)", echo_block))
+
+        self.assertEqual(sorted((written | echoed) - result_keys), [],
+                         "the session writes these tags without declaring them as result keys")
+        self.assertEqual(sorted(echoed - request_keys), [],
+                         "the session echoes settings it never declared as request keys")
+
     def test_provider_registers_the_declared_service_name(self):
         provider = (HAL / "src" / "cameraprovider.h").read_text(encoding="utf-8")
         names = re.findall(r'kServiceName\s*=\s*"([^"]+)"', provider)
