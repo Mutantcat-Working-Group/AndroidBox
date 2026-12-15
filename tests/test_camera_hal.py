@@ -155,6 +155,32 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertNotIn("AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,\n                                                      handle.acquireFenceFd",
                          session)
 
+    def test_result_metadata_uses_the_type_each_tag_is_defined_with(self):
+        """A CaptureResult whose entry type disagrees with its tag is dropped.
+
+        The framework validates every entry against the type the tag is defined
+        with and rejects the whole result when one is wrong, so a single int32
+        written where Android defines a byte loses the entire frame - with no
+        log line that names the offending key.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        written = {tag: call
+                   for call, tag in re.findall(r"metadata\.(add\w+)\((ANDROID_\w+)", session)}
+        # android.hardware.camera.metadata: the type each of these tags carries.
+        expected = {
+            "ANDROID_SENSOR_TIMESTAMP": "addInt64",
+            "ANDROID_CONTROL_AE_STATE": "addByte",
+            "ANDROID_CONTROL_AF_STATE": "addByte",
+            "ANDROID_CONTROL_AWB_STATE": "addByte",
+            "ANDROID_REQUEST_PIPELINE_DEPTH": "addByte",
+            "ANDROID_JPEG_ORIENTATION": "addInt32",
+            "ANDROID_JPEG_SIZE": "addInt32",
+        }
+        self.assertEqual(sorted(written), sorted(expected),
+                         "the set of result tags changed; check the type of each new one")
+        wrong = {tag: call for tag, call in written.items() if call != expected.get(tag)}
+        self.assertEqual(wrong, {}, "these tags are written with the wrong type")
+
     def test_provider_registers_the_declared_service_name(self):
         provider = (HAL / "src" / "cameraprovider.h").read_text(encoding="utf-8")
         names = re.findall(r'kServiceName\s*=\s*"([^"]+)"', provider)
