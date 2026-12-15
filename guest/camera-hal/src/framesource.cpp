@@ -11,6 +11,7 @@
 
 #include <android/log.h>
 #include <chrono>
+#include <string>
 #include <linux/videodev2.h>
 
 namespace androidbox {
@@ -27,6 +28,25 @@ constexpr int kFormatWaitMs = 30000;
 
 void logError(const char* what) {
     __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera", "%s: %s", what, strerror(errno));
+}
+
+// The pixel layout every converter in this provider assumes. The bridge writes
+// YU12; if the writer on the other side of the loopback device picks anything
+// else, the frames arrive in a layout nothing here can read, and the picture is
+// noise. Naming the format in the log is what turns that from a mystery into a
+// one-line diagnosis.
+// V4L2 spells YU12 "YUV420"; the kernel header does not define a YU12 alias.
+constexpr uint32_t kExpectedFourcc = V4L2_PIX_FMT_YUV420;
+
+// A V4L2 fourcc is four characters packed little endian, so it prints in the
+// order a person writes it.
+std::string fourccName(uint32_t fourcc) {
+    std::string name(4, ' ');
+    for (int index = 0; index < 4; ++index) {
+        const char letter = static_cast<char>((fourcc >> (index * 8)) & 0xff);
+        name[static_cast<size_t>(index)] = letter >= 0x20 && letter < 0x7f ? letter : '?';
+    }
+    return name;
 }
 
 }  // namespace
@@ -60,6 +80,15 @@ bool FrameSource::start(const std::string& device) {
         close(fd_);
         fd_ = -1;
         return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (frame_.fourcc != kExpectedFourcc) {
+            __android_log_print(ANDROID_LOG_WARN, "androidbox-camera",
+                                "the loopback camera carries %s, but only %s frames are converted",
+                                fourccName(frame_.fourcc).c_str(),
+                                fourccName(kExpectedFourcc).c_str());
+        }
     }
     if (!setupBuffers()) {
         close(fd_);
@@ -255,8 +284,14 @@ void FrameSource::run() {
                 // The writer changed the format under us; remember it so the
                 // characteristics stay honest for the next session.
                 __android_log_print(ANDROID_LOG_INFO, "androidbox-camera",
-                                    "loopback camera format changed to %ux%u", captured.width,
-                                    captured.height);
+                                    "loopback camera format changed to %ux%u %s", captured.width,
+                                    captured.height, fourccName(captured.fourcc).c_str());
+                if (captured.fourcc != kExpectedFourcc) {
+                    __android_log_print(ANDROID_LOG_WARN, "androidbox-camera",
+                                        "the loopback camera no longer carries %s; frames will "
+                                        "not be converted",
+                                        fourccName(kExpectedFourcc).c_str());
+                }
                 lastWidth = captured.width;
                 lastHeight = captured.height;
                 lastFourcc = captured.fourcc;
