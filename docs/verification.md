@@ -1129,3 +1129,25 @@ is the difference that shows up as a stretched preview.
 `./build.sh` now produces zero warnings, and
 `tests/test_camera_hal.py::test_pixel_converters_build_without_warnings` keeps it
 that way for the translation units that compile on the host.
+
+## The Metadata Blob Is Checked On The Build Host (2026-12-16)
+
+`guest/camera-hal/src/metadata.cpp` writes the `camera_metadata` blob the
+framework parses with libcamera_metadata - a 48 byte header, a 16 byte entry
+table, and a data region for values wider than four bytes. Like the converters it
+includes no Android header, so `guest/camera-hal/tests/metadata_test.cpp` builds
+it on the host and checks the bytes (run by
+`tests/test_camera_hal_host.py`).
+
+What it pins: an empty blob is a header and nothing else; a value of four bytes
+or fewer stays inside its entry and spills nothing; three int32 values spill into
+the data region at an eight byte boundary with the entry holding the offset; the
+table is sorted by tag; every value comes back out of a `MetadataView` unchanged
+and a tag read as the wrong type answers with the caller's fallback rather than
+reading the payload at another type's stride; `copyTo` preserves both the value
+and the type, which is what lets a capture result echo the settings the framework
+sent; and a truncated blob is refused or at worst still safe to query.
+
+One assertion in the first version of the test was itself wrong - a loop that
+claimed to check an entry's type while comparing a tag it had already ruled out -
+and it was removed rather than made to pass.
