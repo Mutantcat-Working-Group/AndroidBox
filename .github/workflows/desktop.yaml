@@ -109,7 +109,11 @@ jobs:
           - os: ubuntu-24.04-arm
             arch: aarch64
             images: aarch64
-          - os: macos-15
+          # Both macOS images are Apple Silicon; macos-14 is picked because the
+          # macos-15 arm64 pool has repeatedly failed to hand over a runner
+          # within its acquisition timeout, which cancels the job without ever
+          # running it. The label is the only part that changes.
+          - os: macos-14
             arch: arm64
             images: aarch64
           - os: macos-15-intel
@@ -301,7 +305,7 @@ jobs:
           case "${{ matrix.os }}" in
             windows-2022) payload=dist/AndroidBox; os_name=Windows; arch=x86_64 ;;
             macos-15-intel) payload=dist/AndroidBox.app; os_name=macOS; arch=x86_64 ;;
-            macos-15) payload=dist/AndroidBox.app; os_name=macOS; arch=arm64 ;;
+            macos-14|macos-15) payload=dist/AndroidBox.app; os_name=macOS; arch=arm64 ;;
             ubuntu-22.04) payload=dist/AndroidBox; os_name=Linux; arch=x86_64 ;;
             ubuntu-24.04-arm) payload=dist/AndroidBox; os_name=Linux; arch=aarch64 ;;
           esac
