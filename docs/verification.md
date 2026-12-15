@@ -1082,3 +1082,35 @@ under the NDK (`-Wsign-compare` warnings remain only in `jpeg.cpp`, as before), 
 `tests/test_camera_hal.py` pins the format contract in both directions. **The
 behaviour in a live guest is still unmeasured for this build**, as recorded in the
 entry above; it is being checked by installing a CI package.
+
+## The Pixel Converters Run On The Build Host (2026-12-16)
+
+Every other part of the provider needs a booted guest to mean anything, but
+`guest/camera-hal/src/pixels.cpp` includes no Android header: it turns a YU12
+frame into the layout of an output buffer. `guest/camera-hal/tests/pixels_test.cpp`
+compiles it with the host compiler and checks the bytes it writes, and
+`tests/test_camera_hal_pixels.py` runs that check as part of the unit suite (it
+skips where no C++ compiler exists).
+
+What it pins, and why each one is a defect that would otherwise only be visible
+as a bad picture:
+
+- a planar copy is exact, including the last row and column, so a row-stride
+  mistake cannot silently drop them;
+- chroma written into an interleaved (NV12-shaped) plane lands on the correct
+  bytes for a pixel stride of two, and the padding past the end of each row is
+  left untouched;
+- an eight by eight frame into a four by four buffer averages two by two luma
+  blocks, which is what makes a downscaled preview look like a picture instead
+  of a mosaic of one pixel in four;
+- the RGBA path returns the value the limited-range conversion actually
+  produces for neutral input, with an opaque alpha;
+- a missing plane or an empty frame is refused rather than written through.
+
+The first run of the test found two things: the interleaved plane in the test was
+exactly full, so its "padding" assertion was reading real samples (the buffer now
+has a stride wider than its samples need, as a gralloc buffer does), and the RGBA
+expectation was off by one - luma 126 converts to 128, not 127, because the
+conversion adds 128 before shifting. The converter was right both times; the
+expectations were not, which is exactly what a test written from the other side
+of the arithmetic is for.
