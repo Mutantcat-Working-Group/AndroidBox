@@ -1,6 +1,7 @@
 # AndroidBox external camera provider.
 #
-# init starts this service from /vendor/bin/hw and the provider registers on
+# init starts this service from /vendor/bin/hw when cameraservice asks for the
+# interface below, and the provider registers on
 # the service manager as ...ICameraProvider/external/0, which matches the
 # VINTF manifest beside this file. The binary name is the one the vendor
 # image's own vendor_file_contexts already labels hal_camera_default_exec, so
@@ -19,6 +20,7 @@
 # external camera HAL reads one V4L2 node, and /dev/video0 is where
 # guest/provision.sh points v4l2loopback.
 service vendor.camera-external /vendor/bin/hw/android.hardware.camera.provider@2.4-external-service --device=/dev/video0
+    interface aidl android.hardware.camera.provider.ICameraProvider/external/0
     class hal
     user system
     group input

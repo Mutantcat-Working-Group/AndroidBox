@@ -1,21 +1,29 @@
 // The camera device session: configure streams, then fill them with frames.
 //
-// Android 13's AIDL camera HAL uses the buffer manager model: configureStreams
-// only describes the streams, and the buffers themselves are pulled from the
-// framework on demand through ICameraDeviceCallback::requestStreamBuffers. The
-// session therefore runs a worker thread that waits for a frame from the
-// loopback device, asks the framework for one buffer per output stream, fills
-// each of them, and hands them back in processCaptureResult.
+// The session fills the buffers the framework attaches to each request. That is
+// the contract CaptureRequest.aidl states for outputBuffers ("the HAL takes
+// ownership of the handles in outputBuffers; the client must not access them
+// until they are returned in a CaptureResult"), and it is the model this HAL
+// deliberately stays on: it does not advertise
+// ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION in its characteristics, so
+// the framework keeps managing the buffers and never calls into the
+// requestStreamBuffers path, where it would dequeue the app's surface on the
+// HAL's binder thread and block there for as long as the app holds every
+// buffer. AOSP's own external camera HAL fills request buffers the same way.
+//
+// The session therefore runs a worker thread that waits for a frame from the
+// loopback device, fills the buffer of every output stream in each queued
+// request, and hands the buffers back in processCaptureResult.
 #ifndef ANDROIDBOX_CAMERA_DEVICE_SESSION_H
 #define ANDROIDBOX_CAMERA_DEVICE_SESSION_H
 
 #include <condition_variable>
 #include <deque>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <aidl/android/hardware/camera/device/BnCameraDeviceSession.h>
@@ -26,13 +34,13 @@
 namespace androidbox {
 namespace camera {
 
-// A graphics buffer handle plus the file descriptors that keep it alive. The
-// framework only attaches the handle the first time it hands a buffer over, so
-// the session has to remember it for every later frame.
+// A graphics buffer handle plus the file descriptors that keep it alive.
 //
-// The descriptors in the reply belong to the reply's ScopedFileDescriptor and
-// close with it, so a cached entry holds duplicates of its own and closes them
-// when the entry is replaced or dropped.
+// The framework hands a buffer over in the request and keeps it until the
+// result comes back, and the descriptors in the request belong to the request's
+// parcel and close with it. The session therefore keeps duplicates of its own
+// for as long as the request it is filling is queued, and closes them when the
+// queued request goes away.
 struct CachedBuffer {
     CachedBuffer() = default;
     ~CachedBuffer();
@@ -43,6 +51,9 @@ struct CachedBuffer {
 
     std::vector<int> fds;
     std::vector<int> ints;
+    // The acquire fence the framework attached, duplicated; -1 when there is
+    // none. AHardwareBuffer_lock takes the descriptor over.
+    int acquireFenceFd = -1;
 };
 
 class CameraDeviceSession
@@ -115,17 +126,15 @@ private:
 
     struct PendingRequest {
         int32_t frameNumber = 0;
-        std::vector<int32_t> streamIds;
+        // One entry per output stream the framework attached a buffer for.
+        std::vector<std::pair<int32_t, CachedBuffer>> buffers;
         std::vector<uint8_t> settings;
     };
 
     // Frame delivery.
     void workerLoop();
     void deliverFrame(const FrameSource::Frame& frame, PendingRequest& request);
-    bool requestStreamBuffer(int32_t streamId,
-                             ::aidl::android::hardware::camera::device::StreamBuffer* out);
-    bool fillStreamBuffer(const Stream& stream,
-                          const ::aidl::android::hardware::camera::device::StreamBuffer& buffer,
+    bool fillStreamBuffer(const Stream& stream, const CachedBuffer& handle,
                           const FrameSource::Frame& frame, size_t* bytesWritten);
     void reportBufferError(const PendingRequest& request, int32_t streamId);
     void reportRequestError(const PendingRequest& request, int32_t streamId);
@@ -155,11 +164,6 @@ private:
     FrameSource frameSource_;
     std::thread worker_;
     bool workerRunning_ = false;
-
-    // Buffers the framework has handed out, keyed by stream then buffer id: the
-    // framework only attaches the handle the first time it sends a buffer.
-    std::mutex bufferCacheMutex_;
-    std::map<int32_t, std::map<int64_t, CachedBuffer>> bufferCache_;
 };
 
 }  // namespace camera

@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 
-def verify(executable, require_runtime=False, require_images=False):
+def verify(executable, require_runtime=False, require_images=False, require_camera_hal=False):
     executable = Path(executable).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="androidbox-frozen-") as directory:
         root = Path(directory)
@@ -22,6 +22,8 @@ def verify(executable, require_runtime=False, require_images=False):
             command.append("--require-runtime")
         if require_images:
             command.append("--require-images")
+        if require_camera_hal:
+            command.append("--require-camera-hal")
         # A windowed frozen executable has no console, so its output is the only
         # way a failing self-test can explain itself inside CI logs.
         completed = subprocess.run(command, cwd=root, env=environment, timeout=90,
@@ -49,6 +51,8 @@ def verify(executable, require_runtime=False, require_images=False):
             raise ValueError("Frozen application did not verify its bundled runtime")
         if require_images and not result.get("images", {}).get("path"):
             raise ValueError("Frozen application did not bundle the Android image disk")
+        if require_camera_hal and not result.get("camera_hal", {}).get("path"):
+            raise ValueError("Frozen application did not bundle the external camera provider")
     print(f"Frozen Qt/noVNC self-test passed: {executable}")
 
 
@@ -61,7 +65,7 @@ def assert_adhoc_signed(target):
         raise ValueError(f"{target} is not ad-hoc signed: {details}")
 
 
-def verify_dmg(image, require_runtime=False, require_images=False):
+def verify_dmg(image, require_runtime=False, require_images=False, require_camera_hal=False):
     image = Path(image).resolve(strict=True)
     assert_adhoc_signed(image)
     subprocess.run(["codesign", "--verify", "--verbose=2", str(image)], check=True)
@@ -78,7 +82,7 @@ def verify_dmg(image, require_runtime=False, require_images=False):
             assert_adhoc_signed(app)
             subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
             verify(app / "Contents/MacOS/AndroidBox", require_runtime=require_runtime,
-                   require_images=require_images)
+                   require_images=require_images, require_camera_hal=require_camera_hal)
         finally:
             subprocess.run(["hdiutil", "detach", str(mount)], check=True, timeout=120)
 
@@ -89,7 +93,10 @@ if __name__ == "__main__":
     parser.add_argument("--require-runtime", action="store_true")
     parser.add_argument("--require-images", action="store_true",
                         help="Require the bundled Android image disk")
+    parser.add_argument("--require-camera-hal", action="store_true",
+                        help="Require the bundled 64-bit external camera provider")
     parser.add_argument("--dmg", action="store_true", help="Mount and verify a macOS disk image")
     args = parser.parse_args()
     operation = verify_dmg if args.dmg else verify
-    operation(args.executable, require_runtime=args.require_runtime, require_images=args.require_images)
+    operation(args.executable, require_runtime=args.require_runtime,
+              require_images=args.require_images, require_camera_hal=args.require_camera_hal)

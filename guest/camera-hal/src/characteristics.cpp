@@ -135,14 +135,14 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
     // android.info
     const uint8_t hardwareLevel = ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL;
     builder.addByte(ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, &hardwareLevel, 1);
-    // Declaring HAL buffer management tells the framework to leave the output
-    // buffers with the HAL: requests then arrive without handles attached and
-    // the session pulls them through requestStreamBuffers instead. Without this
-    // entry the framework attaches the buffers to every request and rejects
-    // requestStreamBuffers outright.
-    const uint8_t bufferManagement =
-            ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION_HIDL_DEVICE_3_5;
-    builder.addByte(ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION, &bufferManagement, 1);
+    // ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION is deliberately absent.
+    // Advertising it flips the framework onto the HAL buffer manager: the
+    // handles are then no longer attached to the requests, and the session has
+    // to pull every buffer through requestStreamBuffers, which the framework
+    // answers by dequeuing the app's surface on the HAL's binder thread and
+    // blocking there until the app returns a buffer. Leaving the entry out keeps
+    // the framework in charge of the buffers it attaches to each request, which
+    // is the model this session fills.
 
     // android.jpeg
     const int32_t thumbnailSizes[] = {0, 0, 176, 144, 240, 144, 256, 144};
@@ -283,7 +283,6 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
         ANDROID_EDGE_AVAILABLE_EDGE_MODES,
         ANDROID_FLASH_INFO_AVAILABLE,
         ANDROID_HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES,
-        ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION,
         ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL,
         ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES,
         ANDROID_JPEG_MAX_SIZE,

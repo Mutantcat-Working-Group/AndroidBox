@@ -42,12 +42,9 @@ constexpr const char* kLogTag = "androidbox-camera";
 
 using aidl::android::hardware::camera::common::Status;
 using aidl::android::hardware::camera::device::BufferStatus;
-using aidl::android::hardware::camera::device::BufferRequestStatus;
 using aidl::android::hardware::camera::device::NotifyMsg;
 using aidl::android::hardware::camera::device::ShutterMsg;
 using aidl::android::hardware::camera::device::StreamBuffer;
-using aidl::android::hardware::camera::device::StreamBuffersVal;
-using aidl::android::hardware::camera::device::StreamBufferRet;
 using aidl::android::hardware::graphics::common::BufferUsage;
 using aidl::android::hardware::graphics::common::Dataspace;
 using aidl::android::hardware::graphics::common::PixelFormat;
@@ -58,6 +55,12 @@ using aidl::android::hardware::graphics::common::PixelFormat;
 constexpr int32_t kHalPixelFormatRgba8888 = 1;
 constexpr int32_t kHalPixelFormatBlob = 33;
 constexpr int32_t kHalPixelFormatImplementationDefined = 34;
+
+// BUFFER_ID_NO_BUFFER from ICameraDeviceCallback.aidl: the buffer the framework
+// attached to the request is identified by its frame number and stream, so the
+// result carries no buffer id of its own. This HAL never asks the framework for
+// extra buffers, which is the only thing a real buffer id is used for.
+constexpr int64_t kBufferIdNoBuffer = 0;
 
 // native_handle_t is a system type that the NDK headers leave out, but the
 // layout is part of the stable ABI: a version word, the fd and int counts, and
@@ -125,27 +128,50 @@ CachedBuffer cacheFrom(const StreamBuffer& buffer) {
     }
     cached.fds.reserve(buffer.buffer.fds.size());
     for (const auto& fd : buffer.buffer.fds) {
-        // The descriptor in the reply belongs to the reply, so the cache keeps a
-        // duplicate of it and closes that when the entry is replaced.
+        // The descriptor in the request belongs to the request's parcel, so the
+        // session keeps a duplicate and closes that when the request is done.
         cached.fds.push_back(fd.get() >= 0 ? dup(fd.get()) : -1);
     }
     cached.ints = buffer.buffer.ints;
+    for (const auto& fd : buffer.acquireFence.fds) {
+        // A well-formed request carries at most one descriptor in the fence.
+        // -1 means "no fence", which is what a buffer that was never written to
+        // arrives with.
+        if (fd.get() >= 0) {
+            cached.acquireFenceFd = dup(fd.get());
+        }
+        break;
+    }
     return cached;
+}
+
+}  // namespace
+
+namespace {
+
+void closeQuietly(int fd) {
+    if (fd >= 0) {
+        close(fd);
+    }
 }
 
 }  // namespace
 
 CachedBuffer::~CachedBuffer() {
     for (int fd : fds) {
-        if (fd >= 0) {
-            close(fd);
-        }
+        closeQuietly(fd);
     }
+    // A fence that no lock took over is still the session's to close.
+    closeQuietly(acquireFenceFd);
 }
 
-CachedBuffer::CachedBuffer(const CachedBuffer& other) : fds(other.fds.size()), ints(other.ints) {
+CachedBuffer::CachedBuffer(const CachedBuffer& other)
+    : fds(other.fds.size()), ints(other.ints), acquireFenceFd(-1) {
     for (size_t i = 0; i < other.fds.size(); ++i) {
         fds[i] = other.fds[i] >= 0 ? dup(other.fds[i]) : -1;
+    }
+    if (other.acquireFenceFd >= 0) {
+        acquireFenceFd = dup(other.acquireFenceFd);
     }
 }
 
@@ -155,32 +181,37 @@ CachedBuffer& CachedBuffer::operator=(const CachedBuffer& other) {
         for (size_t i = 0; i < other.fds.size(); ++i) {
             duplicated[i] = other.fds[i] >= 0 ? dup(other.fds[i]) : -1;
         }
+        const int duplicatedFence =
+                other.acquireFenceFd >= 0 ? dup(other.acquireFenceFd) : -1;
         for (int fd : fds) {
-            if (fd >= 0) {
-                close(fd);
-            }
+            closeQuietly(fd);
         }
+        closeQuietly(acquireFenceFd);
         fds = std::move(duplicated);
         ints = other.ints;
+        acquireFenceFd = duplicatedFence;
     }
     return *this;
 }
 
 CachedBuffer::CachedBuffer(CachedBuffer&& other) noexcept
-    : fds(std::move(other.fds)), ints(std::move(other.ints)) {
+    : fds(std::move(other.fds)), ints(std::move(other.ints)),
+      acquireFenceFd(other.acquireFenceFd) {
     other.fds.clear();
+    other.acquireFenceFd = -1;
 }
 
 CachedBuffer& CachedBuffer::operator=(CachedBuffer&& other) noexcept {
     if (this != &other) {
         for (int fd : fds) {
-            if (fd >= 0) {
-                close(fd);
-            }
+            closeQuietly(fd);
         }
+        closeQuietly(acquireFenceFd);
         fds = std::move(other.fds);
         ints = std::move(other.ints);
+        acquireFenceFd = other.acquireFenceFd;
         other.fds.clear();
+        other.acquireFenceFd = -1;
     }
     return *this;
 }
@@ -390,15 +421,19 @@ bool CameraDeviceSession::streamIsSupported(
             PendingRequest pending;
             pending.frameNumber = request.frameNumber;
             pending.settings = request.settings.metadata;
-            pending.streamIds.reserve(request.outputBuffers.size());
+            pending.buffers.reserve(request.outputBuffers.size());
             for (const auto& buffer : request.outputBuffers) {
-                pending.streamIds.push_back(buffer.streamId);
+                // The handles belong to the request's parcel, so the session
+                // takes its own copy of the descriptors before queueing it.
+                pending.buffers.emplace_back(buffer.streamId, cacheFrom(buffer));
             }
-            // Requests may arrive without any buffers attached; the session
-            // pulls the buffers itself through requestStreamBuffers.
-            if (pending.streamIds.empty()) {
+            // The framework attaches the buffers of every output stream to the
+            // request; a request without any is a framework bug, and answering
+            // it as failed is the only way to keep its frame number from
+            // staying in flight forever.
+            if (pending.buffers.empty()) {
                 for (const auto& stream : streams_) {
-                    pending.streamIds.push_back(stream.id);
+                    pending.buffers.emplace_back(stream.id, CachedBuffer());
                 }
             }
             pending_.push_back(std::move(pending));
@@ -427,8 +462,12 @@ bool CameraDeviceSession::streamIsSupported(
     std::lock_guard<std::mutex> lock(mutex_);
     for (int32_t streamId : in_streamIds) {
         for (auto it = pending_.begin(); it != pending_.end();) {
-            if (std::find(it->streamIds.begin(), it->streamIds.end(), streamId) !=
-                it->streamIds.end()) {
+            const bool carries = std::any_of(
+                    it->buffers.begin(), it->buffers.end(),
+                    [streamId](const std::pair<int32_t, CachedBuffer>& attached) {
+                        return attached.first == streamId;
+                    });
+            if (carries) {
                 reportRequestError(*it, streamId);
                 it = pending_.erase(it);
             } else {
@@ -464,68 +503,18 @@ const CameraDeviceSession::Stream* CameraDeviceSession::findStream(int32_t id) c
     return nullptr;
 }
 
-bool CameraDeviceSession::requestStreamBuffer(int32_t streamId, StreamBuffer* out) {
-    if (callback_ == nullptr) {
-        return false;
-    }
-    std::vector<aidl::android::hardware::camera::device::BufferRequest> requests = {
-            {streamId, 1}};
-    std::vector<StreamBufferRet> rets;
-    BufferRequestStatus status = BufferRequestStatus::FAILED_UNKNOWN;
-    const auto result = callback_->requestStreamBuffers(requests, &rets, &status);
-    if (!result.isOk() || status != BufferRequestStatus::OK || rets.empty()) {
-        __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                            "stream %d could not be filled: reply=%s status=%d replies=%zu",
-                            streamId, result.getDescription().c_str(),
-                            static_cast<int32_t>(status), rets.size());
-        return false;
-    }
-    if (rets[0].streamId != streamId ||
-        rets[0].val.getTag() != StreamBuffersVal::Tag::buffers) {
-        return false;
-    }
-    // The handles are moved out of the framework's reply: ndk::ScopedFileDescriptor
-    // owns the descriptors it carries, so the reply cannot be copied.
-    auto& buffers = rets[0].val.get<StreamBuffersVal::Tag::buffers>();
-    if (buffers.empty()) {
-        return false;
-    }
-    *out = std::move(buffers[0]);
-    return true;
-}
-
-bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const StreamBuffer& buffer,
+bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuffer& handle,
                                            const FrameSource::Frame& frame,
                                            size_t* bytesWritten) {
     *bytesWritten = 0;
-    CachedBuffer cached = cacheFrom(buffer);
-    {
-        std::lock_guard<std::mutex> lock(bufferCacheMutex_);
-        if (cached.fds.empty()) {
-            // The framework only sends the handle the first time; look the buffer
-            // up by its id for every later request.
-            auto streamEntry = bufferCache_.find(buffer.streamId);
-            if (streamEntry == bufferCache_.end()) {
-                return false;
-            }
-            auto entry = streamEntry->second.find(buffer.bufferId);
-            if (entry == streamEntry->second.end()) {
-                return false;
-            }
-            cached = entry->second;
-        } else {
-            bufferCache_[buffer.streamId][buffer.bufferId] = cached;
-        }
-    }
-
-    native_handle_t* handle = makeNativeHandle(cached);
-    if (handle == nullptr) {
+    native_handle_t* native = makeNativeHandle(handle);
+    if (native == nullptr) {
         return false;
     }
     AHardwareBuffer* hardwareBuffer = nullptr;
     // The descriptor the platform library builds its GraphicBuffer from. The
     // framework's own stream configuration is the source of the size and
-    // format, so the cached handle and this description agree.
+    // format, so the request's handle and this description agree.
     AHardwareBuffer_Desc description = {};
     description.width = static_cast<uint32_t>(stream.width);
     description.height = static_cast<uint32_t>(stream.height);
@@ -536,14 +525,14 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const StreamBuf
                         AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
     description.stride = stream.isBlob ? 0 : static_cast<uint32_t>(stream.width);
     const int created = AHardwareBuffer_createFromHandle(
-            &description, handle, kHandleSemanticsDefault, &hardwareBuffer);
+            &description, native, kHandleSemanticsDefault, &hardwareBuffer);
     if (created != 0) {
         // Nothing took the handle over, so it is still ours.
-        free(handle);
+        free(native);
     }
     if (created != 0 || hardwareBuffer == nullptr) {
         __android_log_print(ANDROID_LOG_ERROR, kLogTag,
-                            "cannot adopt a graphics buffer for stream %d: %d", buffer.streamId,
+                            "cannot adopt a graphics buffer for stream %d: %d", stream.id,
                             created);
         return false;
     }
@@ -553,7 +542,10 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const StreamBuf
     AHardwareBuffer_describe(hardwareBuffer, &actual);
     const uint64_t lockUsage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
     void* mapped = nullptr;
-    const int locked = AHardwareBuffer_lock(hardwareBuffer, lockUsage, -1, nullptr, &mapped);
+    // AHardwareBuffer_lock takes the acquire fence over, so the descriptor is
+    // passed on rather than duplicated again.
+    const int locked =
+            AHardwareBuffer_lock(hardwareBuffer, lockUsage, handle.acquireFenceFd, nullptr, &mapped);
     if (locked != 0 || mapped == nullptr) {
         __android_log_print(ANDROID_LOG_ERROR, kLogTag, "cannot lock a graphics buffer: %d",
                             locked);
@@ -724,31 +716,22 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
     result.partialResult = 1;
     int32_t jpegStreamId = -1;
     size_t jpegBytes = 0;
-    for (int32_t streamId : request.streamIds) {
+    for (auto& attached : request.buffers) {
+        const int32_t streamId = attached.first;
+        const CachedBuffer& handle = attached.second;
         const Stream* stream = findStream(streamId);
         if (stream == nullptr) {
             reportBufferError(request, streamId);
             continue;
         }
+        // The framework identifies the buffer it gets back by the frame number
+        // and the stream, not by anything the HAL sends along: the buffer is
+        // returned with no handle and no buffer id of its own.
         StreamBuffer buffer;
-        if (!requestStreamBuffer(streamId, &buffer)) {
-            // The framework does not reclaim a buffer it was told about
-            // only through ERROR_BUFFER, so its count of outstanding
-            // buffers never reaches zero and the request stays in flight.
-            // Answering the whole request instead closes it out.
-            __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                                "no buffer for stream %d in request %d; reporting the "
-                                "request as failed",
-                                streamId, request.frameNumber);
-            reportRequestError(request, streamId);
-            continue;
-        }
+        buffer.streamId = streamId;
+        buffer.bufferId = kBufferIdNoBuffer;
         size_t bytes = 0;
-        const bool filled = fillStreamBuffer(*stream, buffer, frame, &bytes);
-        // The framework matches a returned buffer by its id, and the handle
-        // must not travel back with it.
-        buffer.buffer.fds.clear();
-        buffer.buffer.ints.clear();
+        const bool filled = fillStreamBuffer(*stream, handle, frame, &bytes);
         buffer.status = filled ? BufferStatus::OK : BufferStatus::ERROR;
         if (filled && stream->isBlob) {
             jpegStreamId = streamId;
@@ -797,19 +780,17 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
     }
     result.result.metadata = metadata.build();
 
-    // The reply is built as a vector and the result moved into it: the
-    // buffers it carries own file descriptors and cannot be copied.
     const size_t bufferCount = result.outputBuffers.size();
     std::vector<aidl::android::hardware::camera::device::CaptureResult> results;
     results.push_back(std::move(result));
-const auto returned = callback_->processCaptureResult(results);
-if (!returned.isOk()) {
-    __android_log_print(ANDROID_LOG_ERROR, kLogTag, "returning a frame failed: %s",
-                        returned.getDescription().c_str());
-} else {
-    __android_log_print(ANDROID_LOG_DEBUG, kLogTag, "request %d returned %zu buffers",
-                        request.frameNumber, bufferCount);
-}
+    const auto returned = callback_->processCaptureResult(results);
+    if (!returned.isOk()) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "returning a frame failed: %s",
+                            returned.getDescription().c_str());
+    } else {
+        __android_log_print(ANDROID_LOG_DEBUG, kLogTag, "request %d returned %zu buffers",
+                            request.frameNumber, bufferCount);
+    }
 }
 
 }  // namespace camera

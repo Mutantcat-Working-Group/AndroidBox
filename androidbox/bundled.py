@@ -143,8 +143,47 @@ def verify_images():
     return {"path": disk, "arch": arch, "bytes": size}
 
 
+# The 64-bit external camera provider guest/provision.sh installs into the
+# vendor overlay. The arm64_only Android image ships no provider of its own, so a
+# package without this file leaves every Android camera app without a device.
+CAMERA_HAL = "android.hardware.camera.provider@2.4-external-service"
+# ELF byte 4 is EI_CLASS, where 2 means 64-bit and 1 means 32-bit.
+_ELF_CLASS_64 = 2
+
+
+def camera_hal():
+    """Return the bundled external camera provider, or None outside a package."""
+    root = getattr(sys, "_MEIPASS", None)
+    if root is None:
+        return None
+    path = Path(root) / "guest" / "camera-hal" / "build" / CAMERA_HAL
+    return path if path.is_file() else None
+
+
+def verify_camera_hal():
+    """Prove the package carries a 64-bit provider this guest CPU can run.
+
+    The whole reason this provider exists is that the image's own one is 32-bit
+    and Apple Silicon has no AArch32, so a provider that is present but still
+    32-bit would pass an existence check and then fail exactly the way the
+    missing one did.
+    """
+    path = camera_hal()
+    if path is None:
+        raise ValueError("Missing bundled external camera provider "
+                         f"(guest/camera-hal/build/{CAMERA_HAL})")
+    with path.open("rb") as stream:
+        header = stream.read(5)
+    if len(header) < 5 or header[:4] != b"\x7fELF":
+        raise ValueError(f"Bundled camera provider is not an ELF binary: {path}")
+    if header[4] != _ELF_CLASS_64:
+        raise ValueError(f"Bundled camera provider is not 64-bit: {path}")
+    return {"path": str(path), "bytes": path.stat().st_size}
+
+
 def verify_images_ready():
     """Describe the bundled guest image without expanding a packaged disk.
+
 
     Expanding a multi-gigabyte package takes far longer than a self-test may
     run, so a package is trusted through its trailer instead: the offset and

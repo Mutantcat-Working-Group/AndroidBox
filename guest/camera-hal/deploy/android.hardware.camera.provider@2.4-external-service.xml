@@ -14,7 +14,9 @@
 <manifest version="1.0" type="device">
     <hal format="aidl">
         <name>android.hardware.camera.provider</name>
-        <version>2</version>
+        <!-- The AIDL interface version, not the HIDL 2.4 one the binary's file
+             name comes from: build.sh generates the stubs with --version=1. -->
+        <version>1</version>
         <interface>
             <name>ICameraProvider</name>
             <instance>external/0</instance>

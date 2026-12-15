@@ -187,7 +187,17 @@ jobs:
         shell: bash
         # macOS labels the machine arm64 while the guest disk is named after the
         # architecture QEMU runs, which the matrix carries separately.
-        run: echo "ANDROIDBOX_IMAGES_RAW=$GITHUB_WORKSPACE/images/androidbox-images-${{ matrix.images }}.raw" >> "$GITHUB_ENV"
+        run: |
+          set -euo pipefail
+          echo "ANDROIDBOX_IMAGES_RAW=$GITHUB_WORKSPACE/images/androidbox-images-${{ matrix.images }}.raw" >> "$GITHUB_ENV"
+          # The arm64_only Android image ships no camera provider, so only the
+          # aarch64 package carries the 64-bit replacement and only it is held to
+          # that standard. Every verification step below expands this flag.
+          if [ "${{ matrix.images }}" = aarch64 ]; then
+            echo "ANDROIDBOX_VERIFY_CAMERA_HAL=--require-camera-hal" >> "$GITHUB_ENV"
+          else
+            echo "ANDROIDBOX_VERIFY_CAMERA_HAL=" >> "$GITHUB_ENV"
+          fi
       - run: python scripts/fetch_novnc.py
       - run: python -m pip install '.[desktop,build]'
       - run: python -m PyInstaller packaging/desktop.spec --noconfirm
@@ -200,7 +210,8 @@ jobs:
             Windows) target='dist/AndroidBox/AndroidBox.exe' ;;
             *) target='dist/AndroidBox/AndroidBox' ;;
           esac
-          python scripts/verify_frozen.py "$target" --require-runtime --require-images
+          python scripts/verify_frozen.py "$target" --require-runtime --require-images \
+            $ANDROIDBOX_VERIFY_CAMERA_HAL
       # NSIS embeds the payload as-is, so the executable must carry its
       # signature before makensis reads it into the installer database.
       - name: Create Windows code-signing certificate
@@ -297,7 +308,9 @@ jobs:
           tar -czf "dist/installers/AndroidBox-$version-$os_name-$arch.tar.gz" -C dist "$(basename "$payload")"
       - name: Verify mounted DMG
         if: runner.os == 'macOS'
-        run: python scripts/verify_frozen.py --dmg dist/installers/*.dmg --require-runtime --require-images
+        run: |
+          python scripts/verify_frozen.py --dmg dist/installers/*.dmg \
+            --require-runtime --require-images $ANDROIDBOX_VERIFY_CAMERA_HAL
       - name: Verify installed Windows application
         if: runner.os == 'Windows'
         shell: pwsh
@@ -326,7 +339,8 @@ jobs:
           "$GITHUB_WORKSPACE/dist/installers/AndroidBox-$version-Linux-${{ matrix.arch }}.AppImage" --appimage-extract
           test -x squashfs-root/AppRun
           test -x squashfs-root/usr/lib/androidbox/AndroidBox
-          python "$GITHUB_WORKSPACE/scripts/verify_frozen.py" "$RUNNER_TEMP/squashfs-root/AppRun" --require-runtime --require-images
+          python "$GITHUB_WORKSPACE/scripts/verify_frozen.py" "$RUNNER_TEMP/squashfs-root/AppRun" \
+            --require-runtime --require-images $ANDROIDBOX_VERIFY_CAMERA_HAL
       - uses: actions/upload-artifact@v4
         with:
           name: installer-${{ matrix.os }}

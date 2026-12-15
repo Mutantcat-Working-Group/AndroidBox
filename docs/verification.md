@@ -975,3 +975,68 @@ the frame's own timestamp and Camera3 refused every buffer after the first. Each
 delivered result now advances the sensor timestamp by 1 ms and the shutter and
 `sensor.timestamp` metadata carry the same value; the error is gone from logcat,
 but the preview is still black, so it was a real defect rather than the only one.
+
+## The Camera HAL Buffer Path (2026-12-15)
+
+The entries above measured a provider that reported frames and still showed a
+black preview, with `checkInflightMapLengthLocked: In-flight list too large`
+filling logcat. A rewrite of the buffer path, traced through the framework side
+of Android 13 (`frameworks/av/services/camera/libcameraservice/device3`), says
+why, and this entry records what changed and how far it is verified.
+
+What the framework does, and why this HAL was on the wrong branch of it:
+
+- `AidlCamera3Device::initialize()` sets `mUseHalBufManager` from
+  `ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION` in the static
+  characteristics. The session did not advertise that tag, so the framework kept
+  managing the buffers itself and attached them to every `CaptureRequest`; the
+  session ignored those handles and called
+  `ICameraDeviceCallback::requestStreamBuffers` instead, which the framework
+  answers with `FAILED_ILLEGAL_ARGUMENTS` in that mode. No buffer was ever
+  filled, no `CaptureResult` was ever sent, and every request stayed in the
+  framework's in-flight map — which is exactly the flood above.
+- Advertising the tag (the first attempt at a fix) moves the framework onto the
+  HAL buffer manager, and that path has a worse failure mode: the framework
+  answers `requestStreamBuffers` by dequeuing the app's surface
+  (`Camera3OutputStream::getBufferLockedCommon` → `Surface::dequeueBuffer`) on
+  the *HAL's* binder thread, with no timeout, so a client that holds its buffers
+  leaves the HAL blocked inside a binder transaction. Backtraces of both
+  processes in a live guest confirmed it: the provider's worker sat in
+  `BpCameraDeviceCallback::requestStreamBuffers`, and `cameraserver` sat in
+  `BpGraphicBufferProducer::dequeueBuffer`; the client's disconnect then hung in
+  `Camera3Device::waitUntilDrained`, which held `CameraService::mServiceLock` and
+  made every later `open()` fail with `Too many other clients connecting`.
+
+What the session does now:
+
+1. The characteristics no longer advertise HAL buffer management, so the
+   framework attaches the buffers to each request.
+2. `processCaptureRequest()` duplicates the descriptors of every attached
+   `outputBuffers` entry into the queued request (`CachedBuffer`), and
+   `fillStreamBuffer()` fills that handle — JPEG for a BLOB stream, RGBA for the
+   rest — exactly as `CaptureRequest.aidl` specifies. AOSP's own external camera
+   HAL fills request buffers the same way.
+3. The acquire fence is carried into `AHardwareBuffer_lock()`, which takes it
+   over, and a fence no lock consumed is closed with the queued request.
+4. The result returns each buffer with `bufferId = 0` and no handle, because in
+   this mode the framework matches a returned buffer by frame number and stream.
+5. `requestStreamBuffers` is gone from the session; a request that arrives with
+   no buffers at all is answered with `ERROR_REQUEST`.
+
+Packaging: `guest/provision.sh` already installed the three files this needs
+(binary, VINTF manifest, init `.rc`), and the release workflow already built the
+provider on an aarch64 runner and carried it into every aarch64 package. Two
+gaps in that chain are closed here: the manifest declared AIDL version 2 (the
+HIDL version the binary's file name comes from) instead of the version 1
+`build.sh` generates, and nothing verified that the provider reached the
+installer at all. `androidbox/bundled.py` now checks the bundled provider's ELF
+class, and every aarch64 job in the desktop workflow passes
+`--require-camera-hal` to `scripts/verify_frozen.py`, so a package that loses the
+provider — or ships a 32-bit one — fails the build instead of shipping.
+
+Verification status, stated plainly: the HAL compiles cleanly (90 translation
+units, only two pre-existing `-Wsign-compare` warnings in `jpeg.cpp`), the unit
+suite and `ruff` pass, and the buffer-path contract is pinned by
+`tests/test_camera_hal.py`. **The end-to-end behaviour in a live guest is not yet
+measured for this build**; that now happens by installing a CI package and
+looking at a camera app, rather than by booting a scratch VM on the build host.

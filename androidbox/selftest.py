@@ -13,7 +13,7 @@ from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtWidgets import QApplication
 
 from androidbox.desktop import MainWindow, SettingsDialog
-from androidbox.bundled import verify_images_ready, verify_runtime
+from androidbox.bundled import verify_camera_hal, verify_images_ready, verify_runtime
 from androidbox.display import DisplayServer
 from androidbox.runtime import VMConfig, load_config, reserve_ports
 
@@ -51,6 +51,9 @@ def run_self_test(argv):
     parser.add_argument("--timeout", type=int, default=15)
     parser.add_argument("--require-runtime", action="store_true")
     parser.add_argument("--require-images", action="store_true")
+    # Only the aarch64 package carries this one: the x86_64 guest runs the
+    # provider its own Android image ships.
+    parser.add_argument("--require-camera-hal", action="store_true")
     args = parser.parse_args(argv)
     if args.report:
         args.report.unlink(missing_ok=True)
@@ -65,6 +68,7 @@ def run_self_test(argv):
         diagnostics = {"loads": [], "status": None}
         runtime = {}
         images = {}
+        camera_hal = {}
         started = time.monotonic()
         window.view.loadFinished.connect(lambda success: diagnostics["loads"].append(success))
 
@@ -98,6 +102,8 @@ def run_self_test(argv):
                     runtime.update(verify_runtime())
                 if args.require_images:
                     images.update(verify_images_ready())
+                if args.require_camera_hal:
+                    camera_hal.update(verify_camera_hal())
                 assert window.windowTitle() == "AndroidBox"
                 assert window.start_action.isEnabled()
                 assert not window.stop_action.isEnabled()
@@ -147,6 +153,7 @@ def run_self_test(argv):
             failures.append("Application exited before completing self-test")
         result = {"passed": not failures, "errors": failures, "frozen": bool(getattr(sys, "frozen", False)),
                   "diagnostics": diagnostics, "runtime": runtime, "images": images,
+                  "camera_hal": camera_hal,
                  "elapsed_seconds": round(time.monotonic() - started, 2)}
         if args.report:
             args.report.write_text(json.dumps(result) + "\n", encoding="utf-8")
