@@ -1114,3 +1114,18 @@ expectation was off by one - luma 126 converts to 128, not 127, because the
 conversion adds 128 before shifting. The converter was right both times; the
 expectations were not, which is exactly what a test written from the other side
 of the arithmetic is for.
+
+## The Provider Builds Warning-Free (2026-12-16)
+
+The previous entries recorded two `-Wsign-compare` warnings in `jpeg.cpp` as
+pre-existing and left them alone. They are gone: the block position is cast to
+unsigned before it is compared against the valid size, so the comparison is
+between two unsigned values instead of converting the int into a huge unsigned
+one. The unused `sensorWidth_`/`sensorHeight_` fields are now used for what they
+were collected for - one line at session start naming the size the
+characteristics report and the size the loopback device actually carries, which
+is the difference that shows up as a stretched preview.
+
+`./build.sh` now produces zero warnings, and
+`tests/test_camera_hal.py::test_pixel_converters_build_without_warnings` keeps it
+that way for the translation units that compile on the host.

@@ -13,6 +13,9 @@ pieces that are easy to let drift:
 """
 
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -180,6 +183,28 @@ class CameraHalDeployTests(unittest.TestCase):
                          "the set of result tags changed; check the type of each new one")
         wrong = {tag: call for tag, call in written.items() if call != expected.get(tag)}
         self.assertEqual(wrong, {}, "these tags are written with the wrong type")
+
+    def test_pixel_converters_build_without_warnings(self):
+        """Warnings in this provider have marked real defects before.
+
+        The converters are the only part that compiles on the host, so their
+        warning count is checked here; the NDK build covers the rest in CI.
+        """
+        tool = None
+        for name in ("c++", "clang++", "g++"):
+            tool = shutil.which(name)
+            if tool:
+                break
+        if tool is None:
+            self.skipTest("no C++ compiler on this machine")
+        with tempfile.TemporaryDirectory():
+            completed = subprocess.run(
+                [tool, "-std=c++17", "-Wall", "-Wextra", "-fsyntax-only",
+                 f"-I{HAL / 'src'}", str(HAL / "src" / "pixels.cpp"),
+                 str(HAL / "src" / "jpeg.cpp")],
+                capture_output=True, text=True, errors="replace")
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(completed.stderr.strip(), "", "the converters must build warning-free")
 
     def test_provider_registers_the_declared_service_name(self):
         provider = (HAL / "src" / "cameraprovider.h").read_text(encoding="utf-8")

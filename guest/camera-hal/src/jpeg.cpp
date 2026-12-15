@@ -225,9 +225,14 @@ struct Encoder {
                      uint32_t validHeight, int component) {
         float block[kDctSize];
         for (int y = 0; y < kBlockSize; ++y) {
-            const uint32_t sy = y < validHeight ? y : validHeight - 1;
+            // The block position is an int and the valid size is unsigned; the
+            // cast keeps the comparison between two unsigned values instead of
+            // converting the int to a huge unsigned one.
+            const uint32_t row = static_cast<uint32_t>(y);
+            const uint32_t sy = row < validHeight ? row : validHeight - 1;
             for (int x = 0; x < kBlockSize; ++x) {
-                const uint32_t sx = x < validWidth ? x : validWidth - 1;
+                const uint32_t column = static_cast<uint32_t>(x);
+                const uint32_t sx = column < validWidth ? column : validWidth - 1;
                 block[y * kBlockSize + x] =
                         static_cast<float>(samples[static_cast<size_t>(sy) * stride + sx]) - 128.0f;
             }

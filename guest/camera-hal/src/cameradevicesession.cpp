@@ -267,6 +267,14 @@ CameraDeviceSession::~CameraDeviceSession() {
         return ::ndk::ScopedAStatus::fromServiceSpecificError(
                 static_cast<int32_t>(Status::INTERNAL_ERROR));
     }
+    // The provider reads the loopback device's size when it starts, and the
+    // characteristics report it as the sensor size. The loopback writer can
+    // change the size later, so the two can differ; naming both here is what
+    // makes that visible instead of showing up as a stretched preview.
+    __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                        "serving %s: characteristics say %ux%u, the device carries %ux%u",
+                        videoDevice_.c_str(), sensorWidth_, sensorHeight_,
+                        frameSource_.width(), frameSource_.height());
     callback_ = callback;
     workerRunning_ = true;
     worker_ = std::thread([this] { workerLoop(); });
