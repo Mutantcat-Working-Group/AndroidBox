@@ -1,6 +1,7 @@
 // Encode the loopback camera's frames as JPEG for still capture.
 #include "jpeg.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -243,8 +244,18 @@ struct Encoder {
             for (int x = 0; x < kBlockSize; ++x) {
                 const uint32_t column = static_cast<uint32_t>(x);
                 const uint32_t sx = column < validWidth ? column : validWidth - 1;
-                block[y * kBlockSize + x] =
-                        static_cast<float>(samples[static_cast<size_t>(sy) * stride + sx]) - 128.0f;
+                int sample = samples[static_cast<size_t>(sy) * stride + sx];
+                // The bridge asks FFmpeg for yuv420p, which is limited-range
+                // BT.601 (Y 16..235, Cb/Cr 16..240). JFIF JPEG stores full-range
+                // YCbCr, so expand before the DCT instead of writing crushed
+                // blacks and whites into the photograph.
+                if (component == 0) {
+                    sample = (sample - 16) * 255 / 219;
+                } else {
+                    sample = 128 + (sample - 128) * 255 / 224;
+                }
+                sample = std::min(255, std::max(0, sample));
+                block[y * kBlockSize + x] = static_cast<float>(sample) - 128.0f;
             }
         }
         forwardDct(block);

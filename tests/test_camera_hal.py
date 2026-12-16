@@ -351,10 +351,14 @@ class CameraHalDeployTests(unittest.TestCase):
         """3A behaves differently for a still capture than for a preview.
 
         The framework asks for a template by number (PREVIEW 1, STILL_CAPTURE 2,
-        VIDEO_RECORD 3, MANUAL 4, ZERO_SHUTTER_LAG 5). Answering all of them but
-        the still capture with the preview intent makes a video recording behave
-        like a viewfinder.
+        VIDEO_RECORD 3, VIDEO_SNAPSHOT 4, ZERO_SHUTTER_LAG 5, MANUAL 6). Answering
+        all of them but the still capture with the preview intent makes a video
+        recording behave like a viewfinder.
         """
+        aidl = (HAL / "aidl/android/hardware/camera/device/RequestTemplate.aidl").read_text(
+            encoding="utf-8")
+        self.assertIn("VIDEO_SNAPSHOT = 4", aidl)
+        self.assertIn("MANUAL = 6", aidl)
         characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
         settings = characteristics.split("std::vector<uint8_t> buildDefaultRequestSettings(", 1)[1]
         body = settings.split("return builder.build()")[0]
@@ -363,7 +367,8 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertIn("uint8_t intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;", body)
         for template, intent in ((2, "ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE"),
                                  (3, "ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD"),
-                                 (4, "ANDROID_CONTROL_CAPTURE_INTENT_MANUAL")):
+                                 (4, "ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT"),
+                                 (6, "ANDROID_CONTROL_CAPTURE_INTENT_MANUAL")):
             self.assertIn(f"templateType == {template}", body,
                           f"template {template} has no intent of its own")
             self.assertIn(intent, body, f"template {template} never uses {intent}")
@@ -404,15 +409,32 @@ class CameraHalDeployTests(unittest.TestCase):
                       "the device answers from the shared rule")
         self.assertNotIn("_aidl_return = true", device_body,
                          "the device must not promise every combination")
-        session_body = session.split("bool CameraDeviceSession::streamIsSupported(")[1].split("}")[0]
-        self.assertIn("isStreamSupported(stream)", session_body,
-                      "the session configures by the shared rule")
+        session_body = session.split("CameraDeviceSession::configureStreams(", 1)[1]
+        session_body = session_body.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("isStreamConfigurationSupported(in_requestedConfiguration)", session_body,
+                      "the session configures by the same shared rule as the query")
         # The rule itself has to cover what the characteristics advertise.
         self.assertIn("supportedSizes()", support)
         for format_constant in ("kHalPixelFormatRgba8888", "kHalPixelFormatBlob",
                                 "kHalPixelFormatImplementationDefined",
                                 "kHalPixelFormatYcbcr420888"):
             self.assertIn(format_constant, support)
+
+    def test_advertised_output_stream_limits_match_the_converters(self):
+        """maxNumOutputStreams is [normal, high-speed, stalling]."""
+        characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
+        self.assertIn("const int32_t maxOutputStreams[3] = {3, 0, 1};", characteristics,
+                      "three normal-mode outputs, no high-speed mode, one BLOB")
+
+    def test_stream_combination_limits_match_what_configure_accepts(self):
+        """The query must not promise two JPEG streams or four processed outputs."""
+        support = (HAL / "src" / "streamsupport.cpp").read_text(encoding="utf-8")
+        body = support.split("bool isStreamConfigurationSupported(", 1)[1]
+        self.assertIn("configuration.streams.size() <= 3", body)
+        self.assertIn("blobStreams <= 1", body)
+        self.assertIn("processedStreams <= 3", body)
+        self.assertIn("++processedStreams", body,
+                      "IMPLEMENTATION_DEFINED and YUV outputs are processed too")
 
     def test_a_reconfiguration_answers_the_requests_of_the_previous_one(self):
         """Stale requests describe stream ids that are about to stop existing.
@@ -425,9 +447,13 @@ class CameraHalDeployTests(unittest.TestCase):
         session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
         configure = session.split("CameraDeviceSession::configureStreams(")[1]
         configure = configure.split("CameraDeviceSession::constructDefaultRequestSettings")[0]
-        self.assertIn("stale.swap(pending_)", configure,
-                      "the previous configuration's queue has to be taken, not left behind")
-        self.assertIn("reportRequestError(request, -1)", configure)
+        self.assertIn("queued.failed = true", configure,
+                      "the previous configuration's queue has to be failed, not left behind")
+        self.assertIn("activeRequests_", configure)
+        self.assertIn("flushDone_.wait", configure,
+                      "reconfiguration must wait for the worker to return stale requests")
+        self.assertNotIn("reportRequestError", configure,
+                         "the worker must report stale requests in FIFO order")
 
     def test_errors_use_the_camera_service_status_codes(self):
         """The camera HAL contract reports service-specific statuses.
@@ -524,7 +550,7 @@ class CameraHalDeployTests(unittest.TestCase):
                       "the orientation has to come from the request")
         fill = session.split("bool CameraDeviceSession::fillStreamBuffer(", 1)[1]
         fill = fill.split("\nbool CameraDeviceSession::", 1)[0]
-        self.assertIn("encodeJpegYu12(frame.planes.data(), frame.width, frame.height", fill)
+        self.assertIn("encodeJpegYu12(jpegPixels, jpegWidth, jpegHeight, jpegStride, quality", fill)
         self.assertIn("jpegOrientationFor(settings)", fill,
                       "the encoder has to be told which way to turn the picture")
         self.assertIn("metadata.addInt32(ANDROID_JPEG_ORIENTATION, &orientation",
@@ -557,6 +583,103 @@ class CameraHalDeployTests(unittest.TestCase):
         # still away becomes a busy loop in a vendor process.
         failed = worker.split("if (!connect())", 1)[1].split("\n        }", 1)[0]
         self.assertIn("usleep", failed, "a failed reconnect has to wait before retrying")
+
+    def test_buffer_ids_are_cached_and_reused(self):
+        """StreamBuffer.aidl requires a bufferId-to-handle map for the session.
+
+        The first submission carries both id and handle; later submissions carry
+        only the id and a null handle. Without the cache a perfectly valid reused
+        preview buffer looks empty and comes back as ERROR_BUFFER.
+        """
+        header = (HAL / "src" / "cameradevicesession.h").read_text(encoding="utf-8")
+        self.assertIn("bufferCache_", header)
+        source = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        process = source.split("CameraDeviceSession::processCaptureRequest(", 1)[1]
+        process = process.split("\\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("buffer.bufferId", process)
+        self.assertIn("bufferCache_.find", process)
+        self.assertIn("in_cachesToRemove", process)
+        self.assertIn("bufferCache_.erase", process)
+        configure = source.split("CameraDeviceSession::configureStreams(", 1)[1]
+        configure = configure.split("\\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("bufferCache_", configure,
+                      "removed streams must drop their cached handles")
+
+    def test_a_rejected_graphics_handle_has_its_fds_closed(self):
+        """If createFromHandle refuses the handle, ownership stays with us.
+
+        The handle now owns duplicated descriptors. Freeing only the native
+        handle structure leaks every one of them on the error path, so a buffer
+        the framework allocated with an incompatible format leaks an fd per
+        frame.
+        """
+        source = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        failure = source.split("if (created != 0) {", 1)[1].split("\\n    }", 1)[0]
+        self.assertIn("native->numFds", failure)
+        self.assertIn("::close", failure)
+
+    def test_jpeg_max_size_covers_the_largest_advertised_blob_stream(self):
+        """The framework allocates every BLOB buffer from android.jpeg.maxSize.
+
+        The provider advertises JPEG streams larger than the loopback sensor, so
+        the maximum must come from the largest advertised stream, with room for
+        the CameraBlob transport header the HAL writes at the end of the buffer.
+        """
+        characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
+        block = characteristics.split("int32_t jpegMaxSize", 1)[1]
+        block = block.split("builder.addInt32(ANDROID_JPEG_MAX_SIZE", 1)[0]
+        self.assertIn("sizeList()", block)
+        self.assertIn("sizeof(", block)
+        self.assertIn("CameraBlob", block)
+        self.assertNotIn("sensorWidth * sensorHeight * 3 / 2", block)
+
+    def test_jpeg_buffers_end_with_the_camera_blob_transport_header(self):
+        """CameraBlobId.aidl requires the header at buffer_size-sizeof(CameraBlob).
+
+        Without it the framework cannot tell where the JPEG ends and the zero
+        padding after it becomes part of the image, so a still capture may fail
+        to decode even though the encoder produced a valid JPEG.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        fill = session.split("bool CameraDeviceSession::fillStreamBuffer(", 1)[1]
+        fill = fill.split("\nvoid CameraDeviceSession::reportBufferError", 1)[0]
+        self.assertIn("CameraBlob", fill)
+        self.assertIn("CameraBlobId::JPEG", fill)
+        self.assertIn("headerSize = sizeof(", fill)
+        self.assertIn("capacity - headerSize", fill)
+        self.assertIn("jpeg.size() + headerSize <= capacity", fill)
+
+    def test_the_graphics_handle_gets_its_own_fd_duplicates(self):
+        """AHardwareBuffer takes ownership of the handle it is given.
+
+        Passing the CachedBuffer's own descriptor numbers transfers ownership of
+        them to GraphicBuffer, but ~CachedBuffer still closes the same numbers
+        when the request goes away. That double close can shut down an unrelated
+        socket or epoll instance that reused the number in between.
+        """
+        source = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        helper = source.split("native_handle_t* makeNativeHandle(", 1)[1]
+        helper = helper.split("\\nCachedBuffer cacheFrom(", 1)[0]
+        self.assertIn("dup(cached.fds[i])", helper,
+                      "the handle must own duplicates, not the cache's descriptors")
+        self.assertNotIn("handle->data[i] = cached.fds[i];", helper)
+
+    def test_a_writer_changing_resolution_is_not_read_with_stale_dimensions(self):
+        """The loopback writer may change resolution while the reader stays open.
+
+        The host streamer preserves the webcam's aspect ratio, so switching from
+        4:3 to 16:9 changes the V4L2 format under an existing camera session. A
+        reader that keeps using the dimensions cached at connect time interprets
+        the new planes with the old strides and delivers a corrupted picture.
+        """
+        source = (HAL / "src" / "framesource.cpp").read_text(encoding="utf-8")
+        pump = source.split("void FrameSource::pump() {", 1)[1]
+        self.assertIn("VIDIOC_G_FMT", pump,
+                      "the current format has to be read from the device, not from the cache")
+        self.assertIn("captured.width = current.fmt.pix.width", pump)
+        self.assertIn("captured.height = current.fmt.pix.height", pump)
+        self.assertIn("captured.fourcc = current.fmt.pix.pixelformat", pump)
+        self.assertNotIn("captured.width = frame_.width", pump)
 
     def test_an_errored_request_returns_every_buffer_it_was_given(self):
         """ERROR_REQUEST closes a frame, not the application's buffer queue.
@@ -630,12 +753,279 @@ class CameraHalDeployTests(unittest.TestCase):
         camera app is talking to a device that stopped answering.
         """
         session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
-        timeout = session.split("if (!frameSource_.waitForFrame(frame, 1000)) {")[1]
+        timeout = session.split("if (!frameSource_.waitForFrame(frame, 1000, cancellationGeneration)) {")[1]
         branch = timeout.split("continue;")[0]
-        self.assertIn("while (!pending_.empty())", branch,
-                      "the whole backlog has to be taken, not just the request in hand")
-        self.assertIn("reportRequestError(queued, -1)", branch,
-                      "every stale request needs its own ERROR_REQUEST")
+        self.assertIn("for (auto& queued : pending_)", branch,
+                      "the whole backlog has to be marked, not just the request in hand")
+        self.assertIn("queued.failed = true", branch,
+                      "queued requests must drain without one timeout per frame")
+        self.assertNotIn("reportRequestError(queued", branch,
+                         "the worker must report the backlog later in FIFO order")
+
+    def test_flush_quiesces_the_active_request_and_the_queue(self):
+        """flush() must not return while the worker still owns a request.
+
+        Draining only pending_ lets the worker emit a late result after the
+        framework has reconfigured or closed the session. The flush state also
+        makes a request racing with flush() pending work that must be drained.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        flush = session.split("CameraDeviceSession::flush()", 1)[1]
+        flush = flush.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("flushing_ = true", flush)
+        self.assertIn("activeRequests_", flush)
+        self.assertIn("pending_", flush)
+        self.assertIn("frameSource_.cancelWait()", flush,
+                      "an active frame wait must be woken instead of delaying flush")
+        self.assertIn("flushDone_.wait", flush)
+        self.assertIn("pending_.empty() && activeRequests_.empty()", flush)
+        process = session.split("CameraDeviceSession::processCaptureRequest(", 1)[1]
+        process = process.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("if (flushing_)", process,
+                      "a request submitted during flush must be failed and drained")
+
+    def test_close_returns_every_accepted_request_before_the_callback_goes_away(self):
+        """close() must complete queued and active requests, not silently lose them."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        close = session.split("CameraDeviceSession::close()", 1)[1]
+        close = close.split("\nbool CameraDeviceSession::", 1)[0]
+        self.assertIn("activeRequests_", close)
+        self.assertIn("queued.failed = true", close)
+        self.assertIn("frameSource_.cancelWait()", close)
+        self.assertIn("worker_.join()", close)
+        self.assertLess(close.index("worker_.join()"), close.index("callback_.reset()"),
+                        "the worker must finish before its callback is reset")
+
+    def test_only_the_worker_thread_emits_capture_results(self):
+        """Errors from flush/configure/overflow must not overtake older frames.
+
+        ICameraDeviceCallback requires one processCaptureResult at a time and
+        per-stream FIFO order. Routing both normal and error results through the
+        worker gives both properties without a second result dispatcher.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        self.assertEqual(session.count("callback_->processCaptureResult"), 2,
+                         "only reportRequestError and deliverFrame may return results")
+        for name in ("CameraDeviceSession::processCaptureRequest(",
+                     "CameraDeviceSession::flush()",
+                     "CameraDeviceSession::configureStreams(",
+                     "CameraDeviceSession::signalStreamFlush("):
+            body = session.split(name, 1)[1].split("\n::ndk::ScopedAStatus ", 1)[0]
+            self.assertNotIn("reportRequestError", body,
+                             f"{name} must leave ordered error delivery to the worker")
+            self.assertNotIn("processCaptureResult", body)
+        worker = session.split("void CameraDeviceSession::workerLoop()", 1)[1]
+        worker = worker.split("\nvoid CameraDeviceSession::deliverFrame", 1)[0]
+        self.assertIn("reportRequestError", worker)
+        self.assertIn("deliverFrame", worker)
+
+    def test_signal_stream_flush_ignores_a_stale_configuration_generation(self):
+        """A delayed signal must not fail requests from the new configuration."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        signal = session.split("CameraDeviceSession::signalStreamFlush(", 1)[1]
+        signal = signal.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("in_streamConfigCounter < streamConfigCounter_", signal)
+        self.assertNotIn("reportRequestError", signal,
+                         "whole-request errors here would fail non-designated streams too")
+
+    def test_empty_settings_repeat_the_previous_request(self):
+        """CaptureRequest.aidl defines an empty settings blob as 'same as last'."""
+        header = (HAL / "src" / "cameradevicesession.h").read_text(encoding="utf-8")
+        self.assertIn("lastSettings_", header)
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        process = session.split("CameraDeviceSession::processCaptureRequest(", 1)[1]
+        process = process.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("request.settings.metadata.empty()", process)
+        self.assertIn("pending.settings = lastSettings_", process)
+        self.assertIn("malformed = true", process,
+                      "the first request after configure cannot have empty settings")
+        configure = session.split("CameraDeviceSession::configureStreams(", 1)[1]
+        configure = configure.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("lastSettings_.clear()", configure)
+
+    def test_targetless_request_errors_do_not_emit_an_empty_result(self):
+        """ERROR_REQUEST alone completes a request that has no output buffers."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        body = session.split("void CameraDeviceSession::reportRequestError(", 1)[1]
+        body = body.split("\nvoid CameraDeviceSession::", 1)[0]
+        self.assertIn("if (request.buffers.empty())", body)
+        self.assertLess(body.index("if (request.buffers.empty())"),
+                        body.index("callback_->processCaptureResult"),
+                        "a targetless error must stop after its notification")
+
+    def test_session_methods_reject_calls_after_close(self):
+        """Every session method except close/repeatingRequestEnd must fail after close."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        for name in ("CameraDeviceSession::configureStreams(",
+                     "CameraDeviceSession::constructDefaultRequestSettings(",
+                     "CameraDeviceSession::flush()",
+                     "CameraDeviceSession::getCaptureRequestMetadataQueue(",
+                     "CameraDeviceSession::getCaptureResultMetadataQueue(",
+                     "CameraDeviceSession::isReconfigurationRequired(",
+                     "CameraDeviceSession::processCaptureRequest(",
+                     "CameraDeviceSession::signalStreamFlush(",
+                     "CameraDeviceSession::switchToOffline("):
+            body = session.split(name, 1)[1].split("\n::ndk::ScopedAStatus ", 1)[0]
+            self.assertIn("closed_", body, f"{name} must reject a closed session")
+            self.assertTrue("INTERNAL_ERROR" in body or "internalError()" in body,
+                            f"{name} must return the contract's post-close status")
+
+    def test_unsupported_request_templates_are_rejected(self):
+        """MANUAL/ZSL/vendor templates must not silently get automatic defaults."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        body = session.split("CameraDeviceSession::constructDefaultRequestSettings(", 1)[1]
+        body = body.split("\n::ndk::ScopedAStatus ", 1)[0]
+        for supported in ("RequestTemplate::PREVIEW", "RequestTemplate::STILL_CAPTURE",
+                          "RequestTemplate::VIDEO_RECORD", "RequestTemplate::VIDEO_SNAPSHOT"):
+            self.assertIn(supported, body)
+        self.assertIn("ILLEGAL_ARGUMENT", body)
+        self.assertIn("in_type != RequestTemplate::VIDEO_SNAPSHOT", body,
+                      "all other templates, including MANUAL and ZSL, must be rejected")
+
+    def test_inline_settings_are_required_when_no_fmq_is_offered(self):
+        """CaptureRequest.fmqSettingsSize must be zero for this inline-only session."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        process = session.split("CameraDeviceSession::processCaptureRequest(", 1)[1]
+        process = process.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("request.fmqSettingsSize != 0", process)
+        self.assertIn("malformed = true", process)
+
+    def test_a_frame_wait_can_be_cancelled_without_a_frame(self):
+        """flush()/close() must be able to wake the worker's V4L2 wait immediately."""
+        header = (HAL / "src" / "framesource.h").read_text(encoding="utf-8")
+        source = (HAL / "src" / "framesource.cpp").read_text(encoding="utf-8")
+        self.assertIn("void cancelWait()", header)
+        self.assertIn("cancellationGeneration()", header)
+        self.assertIn("waitGeneration_", header)
+        self.assertIn("void FrameSource::cancelWait()", source)
+        wait = source.split("bool FrameSource::waitForFrame(", 1)[1]
+        self.assertIn("waitGeneration_ != generation", wait)
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        worker = session.split("void CameraDeviceSession::workerLoop()", 1)[1]
+        self.assertLess(worker.index("frameSource_.cancellationGeneration()"),
+                        worker.index("failed = request->failed"),
+                        "the generation must be captured before the failed-state check")
+        self.assertIn("waitForFrame(frame, 1000, cancellationGeneration)", worker,
+                      "a cancellation before the wait must still be observed")
+
+    def test_disabled_3a_controls_report_inactive_states(self):
+        """CONTROL_MODE_OFF must not claim AE/AWB converged."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        deliver = session.split("void CameraDeviceSession::deliverFrame(", 1)[1]
+        self.assertIn("requestSettings.byteValue(ANDROID_CONTROL_MODE", deliver)
+        self.assertIn("controlsOff ? ANDROID_CONTROL_AE_STATE_INACTIVE", deliver)
+        self.assertIn("controlsOff ? ANDROID_CONTROL_AWB_STATE_INACTIVE", deliver)
+
+    def test_jpeg_uses_requested_quality_and_stream_dimensions(self):
+        """JPEG_QUALITY is a request control and BLOB size is the stream size."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        fill = session.split("bool CameraDeviceSession::fillStreamBuffer(", 1)[1]
+        fill = fill.split("\nvoid CameraDeviceSession::reportBufferError", 1)[0]
+        self.assertIn("settings.byteValue(ANDROID_JPEG_QUALITY, 90)", fill,
+                      "JPEG_QUALITY is a BYTE tag, not an int32")
+        self.assertIn("std::min(100, std::max(1, quality))", fill)
+        self.assertIn("frame.width != width || frame.height != height", fill,
+                      "the JPEG must be scaled to the configured BLOB stream")
+        self.assertIn("jpegWidth = width", fill)
+        self.assertIn("jpegHeight = height", fill)
+        self.assertIn("jpegStride = width", fill)
+
+    def test_the_source_stride_is_used_for_every_conversion(self):
+        """V4L2 bytesperline can exceed width; using width reads padded rows wrong."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        fill = session.split("bool CameraDeviceSession::fillStreamBuffer(", 1)[1]
+        fill = fill.split("\nvoid CameraDeviceSession::reportBufferError", 1)[0]
+        self.assertGreaterEqual(fill.count("frame.stride"), 3,
+                                "JPEG, YUV and RGBA all need the source row stride")
+        self.assertNotIn("frame.width, frame.height, frame.width", fill)
+
+    def test_rgb888_is_not_written_as_rgba8888(self):
+        """RGB_888 is three bytes per pixel; the RGBA writer would overrun it."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        helper = session.split("bool isRgbaFormat(", 1)[1].split("\n}", 1)[0]
+        self.assertNotIn("AHARDWAREBUFFER_FORMAT_R8G8B8_UNORM", helper)
+        self.assertIn("AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM", helper)
+
+    def test_thumbnail_sizes_do_not_promise_unsupported_images(self):
+        """The encoder has no thumbnail path, so only the zero size is honest."""
+        characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
+        self.assertIn("const int32_t thumbnailSizes[] = {0, 0};", characteristics)
+        self.assertIn("ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES, thumbnailSizes, 2",
+                      characteristics)
+
+    def test_face_detect_mode_is_not_a_static_characteristic(self):
+        """It is a request/result key, not an entry in availableCharacteristicsKeys."""
+        characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
+        keys = characteristics.split("const int32_t characteristicsKeys[] = {", 1)[1]
+        keys = keys.split("};", 1)[0]
+        self.assertNotIn("ANDROID_STATISTICS_FACE_DETECT_MODE", keys)
+        self.assertIn("ANDROID_STATISTICS_FACE_DETECT_MODE", characteristics)
+
+    def test_explicit_stream_dataspace_is_respected(self):
+        """HalStream.aidl requires the requested dataspace for explicit formats."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        configure = session.split("CameraDeviceSession::configureStreams(", 1)[1]
+        configure = configure.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("requested.dataSpace", configure)
+        self.assertIn("implementationDefined", configure,
+                      "only IMPLEMENTATION_DEFINED may use an override dataspace")
+        self.assertIn("stream.dataSpace = implementationDefined ? Dataspace::UNKNOWN",
+                      configure, "the fill path must use the override dataspace it advertised")
+        fill = session.split("bool CameraDeviceSession::fillStreamBuffer(", 1)[1]
+        self.assertIn("convertRgbaToYuv420", fill,
+                      "YUV output must be converted, not relabelled, for its dataspace")
+        self.assertIn("dataspaceIsBt709(stream.dataSpace, width, height)", fill)
+        self.assertIn("dataspaceIsLimited(stream.dataSpace)", fill)
+
+    def test_unsupported_yuv_dataspaces_are_rejected(self):
+        """BT.2020/P3/other matrices must not be filled with BT.601 bytes."""
+        support = (HAL / "src" / "streamsupport.cpp").read_text(encoding="utf-8")
+        self.assertIn("isSupportedYuvDataspace(stream.dataSpace)", support)
+        helper = support.split("bool isSupportedYuvDataspace(", 1)[1]
+        helper = helper.split("\n}", 1)[0]
+        for allowed in ("Dataspace::UNKNOWN", "Dataspace::JFIF", "Dataspace::BT601_625",
+                        "Dataspace::BT601_525", "Dataspace::BT709",
+                        "Dataspace::BT709_FULL_RANGE"):
+            self.assertIn(allowed, helper)
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        self.assertIn("return range == 0 || range == (2 << 27);", session,
+                      "UNKNOWN/unspecified YCbCr range is limited by contract")
+
+    def test_reconnect_unmaps_each_buffer_with_its_real_length(self):
+        """munmap(length=0) fails and leaks every mapping on each reconnect."""
+        source = (HAL / "src" / "framesource.cpp").read_text(encoding="utf-8")
+        teardown = source.split("void FrameSource::teardownBuffers()", 1)[1]
+        teardown = teardown.split("\nvoid FrameSource::run()", 1)[0]
+        self.assertIn("bufferLengths_[index]", teardown)
+        self.assertNotIn("munmap(mapped, 0)", teardown)
+
+    def test_any_source_format_change_reconnects_before_conversion(self):
+        """A smaller/different format also invalidates the dequeued buffer."""
+        source = (HAL / "src" / "framesource.cpp").read_text(encoding="utf-8")
+        pump = source.split("void FrameSource::pump()", 1)[1]
+        self.assertIn("captured.stride != lastStride", pump)
+        self.assertIn("captured.fourcc != lastFourcc", pump)
+        changed = pump.split("if (captured.width != lastWidth", 1)[1]
+        changed = changed.split("const size_t chromaHeight", 1)[0]
+        self.assertIn("requeue()", changed)
+        self.assertIn("break;", changed)
+
+    def test_reconnect_retires_a_frame_from_the_old_mapping(self):
+        """An unpublished old frame must not be relabelled with the new format."""
+        source = (HAL / "src" / "framesource.cpp").read_text(encoding="utf-8")
+        disconnect = source.split("void FrameSource::disconnect()", 1)[1]
+        disconnect = disconnect.split("\nvoid FrameSource::stop()", 1)[0]
+        self.assertIn("frame_.planes.clear()", disconnect)
+        self.assertIn("seenSerial_ = frameSerial_", disconnect)
+        self.assertIn("frame_.timestampNs = 0", disconnect)
+
+    def test_non_yu12_or_short_source_frames_are_rejected(self):
+        """The converters only understand complete planar YU12 frames."""
+        source = (HAL / "src" / "framesource.cpp").read_text(encoding="utf-8")
+        pump = source.split("void FrameSource::pump()", 1)[1]
+        self.assertIn("captured.fourcc != kExpectedFourcc", pump)
+        self.assertIn("used < requiredBytes", pump)
+        self.assertIn("used > capacity", pump)
 
     def test_each_stream_reports_the_buffer_the_framework_really_allocated(self):
         """What was asked for against what was allocated, once per stream.

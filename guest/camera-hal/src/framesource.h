@@ -25,6 +25,7 @@ public:
     struct Frame {
         uint32_t width = 0;
         uint32_t height = 0;
+        uint32_t stride = 0;  // V4L2 bytesperline of the luma plane.
         uint32_t fourcc = 0;  // V4L2 fourcc of the pixel data.
         int64_t timestampNs = 0;
         std::vector<uint8_t> planes;
@@ -44,7 +45,14 @@ public:
 
     // Waits up to timeoutMs for a frame newer than the last one returned.
     // Returns false when the device stops producing frames.
-    bool waitForFrame(Frame& out, int timeoutMs);
+    bool waitForFrame(Frame& out, int timeoutMs, uint64_t cancellationGeneration);
+    // Capture before checking request state so a cancellation that lands before
+    // waitForFrame() is still observed instead of sleeping for the full timeout.
+    uint64_t cancellationGeneration();
+    // Wake a waiter without manufacturing a frame. flush()/close() use this to
+    // turn an in-flight request into an error immediately instead of waiting for
+    // the next camera frame.
+    void cancelWait();
 
     // The format the device currently carries, for the static characteristics.
     uint32_t width() const;
@@ -74,6 +82,7 @@ private:
     std::condition_variable frameReady_;
     uint64_t frameSerial_ = 0;   // Increments for every frame captured.
     uint64_t seenSerial_ = 0;    // Last serial handed to a caller.
+    uint64_t waitGeneration_ = 0;  // Changes when a waiter must be cancelled.
     Frame frame_;
 
     std::vector<void*> buffers_;

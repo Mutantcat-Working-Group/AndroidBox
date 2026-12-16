@@ -96,15 +96,6 @@ bool FrameSource::connect() {
         disconnect();
         return false;
     }
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (frame_.fourcc != kExpectedFourcc) {
-            __android_log_print(ANDROID_LOG_WARN, "androidbox-camera",
-                                "the loopback camera carries %s, but only %s frames are converted",
-                                fourccName(frame_.fourcc).c_str(),
-                                fourccName(kExpectedFourcc).c_str());
-        }
-    }
     if (!setupBuffers()) {
         disconnect();
         return false;
@@ -118,6 +109,16 @@ void FrameSource::disconnect() {
         close(fd_);
         fd_ = -1;
     }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // A frame published just before the bridge restarted belongs to the old
+        // mapping. Retire it so the next waiter cannot receive those planes under
+        // the format queryFormat() is about to install.
+        frame_.planes.clear();
+        frame_.timestampNs = 0;
+        seenSerial_ = frameSerial_;
+    }
+    frameReady_.notify_all();
 }
 
 void FrameSource::stop() {
@@ -145,16 +146,33 @@ bool FrameSource::queryFormat() {
             const uint32_t width = format.fmt.pix.width;
             const uint32_t height = format.fmt.pix.height;
             const uint32_t fourcc = format.fmt.pix.pixelformat;
+            const uint32_t stride = format.fmt.pix.bytesperline != 0
+                    ? format.fmt.pix.bytesperline
+                    : width;
             if (width == 0 || height == 0 || width > 8192 || height > 8192) {
                 __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
                                     "the loopback camera reports an unusable size %ux%u", width,
                                     height);
                 return false;
             }
+            if (fourcc != kExpectedFourcc) {
+                __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
+                                    "the loopback camera carries %s, but only %s is supported",
+                                    fourccName(fourcc).c_str(), fourccName(kExpectedFourcc).c_str());
+                return false;
+            }
+            if ((width & 1) != 0 || (height & 1) != 0 || (stride & 1) != 0 || stride < width) {
+                __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
+                                    "the loopback camera reports an unusable YU12 layout %ux%u "
+                                    "stride %u",
+                                    width, height, stride);
+                return false;
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 frame_.width = width;
                 frame_.height = height;
+                frame_.stride = stride;
                 frame_.fourcc = fourcc;
             }
             return true;
@@ -230,8 +248,10 @@ void FrameSource::teardownBuffers() {
         int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         ioctl(fd_, VIDIOC_STREAMOFF, &type);
     }
-    for (void* mapped : buffers_) {
-        munmap(mapped, 0);
+    for (size_t index = 0; index < buffers_.size(); ++index) {
+        // munmap() with length zero fails with EINVAL, leaking every mapping on
+        // each reconnect. The length has to be the one returned by VIDIOC_QUERYBUF.
+        munmap(buffers_[index], bufferLengths_[index]);
     }
     buffers_.clear();
     bufferLengths_.clear();
@@ -283,11 +303,13 @@ void FrameSource::run() {
 void FrameSource::pump() {
     uint32_t lastWidth = 0;
     uint32_t lastHeight = 0;
+    uint32_t lastStride = 0;
     uint32_t lastFourcc = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         lastWidth = frame_.width;
         lastHeight = frame_.height;
+        lastStride = frame_.stride;
         lastFourcc = frame_.fourcc;
     }
     while (running_) {
@@ -315,19 +337,80 @@ void FrameSource::pump() {
             logError("dequeuing from the loopback camera failed");
             break;
         }
+        if (buffer.index >= bufferLengths_.size()) {
+            __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
+                                "the loopback camera returned invalid buffer index %u",
+                                buffer.index);
+            break;
+        }
         size_t used = buffer.bytesused;
         const size_t capacity = bufferLengths_[buffer.index];
+        const auto requeue = [&]() { ioctl(fd_, VIDIOC_QBUF, &buffer); };
         if (used > capacity) {
-            used = capacity;
+            __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
+                                "the loopback camera returned %zu bytes for a %zu byte buffer",
+                                used, capacity);
+            requeue();
+            break;
         }
         Frame captured;
-        // The loopback device tells us the frame size through the format it was
-        // last asked for, not through the buffer itself.
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            captured.width = frame_.width;
-            captured.height = frame_.height;
-            captured.fourcc = frame_.fourcc;
+        // The writer owns the loopback format and may change it while this
+        // reader stays open (the host streamer preserves the webcam's aspect
+        // ratio). A dequeued buffer may have been produced under either format,
+        // so any geometry change invalidates it: requeue and reconnect instead
+        // of interpreting the new description with the old mapping.
+        struct v4l2_format current = {};
+        current.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        if (ioctl(fd_, VIDIOC_G_FMT, &current) < 0) {
+            logError("cannot read the loopback camera format after a frame");
+            requeue();
+            break;
+        }
+        captured.width = current.fmt.pix.width;
+        captured.height = current.fmt.pix.height;
+        captured.stride = current.fmt.pix.bytesperline != 0
+                ? current.fmt.pix.bytesperline
+                : captured.width;
+        captured.fourcc = current.fmt.pix.pixelformat;
+        if (captured.width == 0 || captured.height == 0 || captured.width > 8192 ||
+            captured.height > 8192 || (captured.width & 1) != 0 ||
+            (captured.height & 1) != 0 || (captured.stride & 1) != 0 ||
+            captured.stride < captured.width || captured.fourcc != kExpectedFourcc) {
+            __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
+                                "the loopback camera changed to an unusable YU12 layout "
+                                "%ux%u stride %u format %s",
+                                captured.width, captured.height, captured.stride,
+                                fourccName(captured.fourcc).c_str());
+            requeue();
+            break;
+        }
+        if (captured.width != lastWidth || captured.height != lastHeight ||
+            captured.stride != lastStride || captured.fourcc != lastFourcc) {
+            __android_log_print(ANDROID_LOG_INFO, "androidbox-camera",
+                                "loopback camera format changed to %ux%u stride %u %s; "
+                                "reconnecting before converting a frame",
+                                captured.width, captured.height, captured.stride,
+                                fourccName(captured.fourcc).c_str());
+            requeue();
+            break;
+        }
+        const size_t chromaHeight = captured.height / 2;
+        const size_t chromaStride = captured.stride / 2;
+        const size_t requiredBytes = static_cast<size_t>(captured.stride) * captured.height +
+                                     2 * chromaStride * chromaHeight;
+        const size_t frameBytes = current.fmt.pix.sizeimage != 0
+                ? static_cast<size_t>(current.fmt.pix.sizeimage)
+                : requiredBytes;
+        if (frameBytes > capacity || used < requiredBytes) {
+            // The mapping or this particular frame is too small for the format
+            // it claims. Rebuild the stream rather than reading past the buffer
+            // or publishing a truncated plane.
+            __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
+                                "loopback camera frame does not fit: used %zu, need %zu, "
+                                "capacity %zu",
+                                used, requiredBytes, capacity);
+            requeue();
+            break;
         }
         captured.timestampNs = static_cast<int64_t>(buffer.timestamp.tv_sec) * 1000000000LL +
                                buffer.timestamp.tv_usec * 1000LL;
@@ -335,26 +418,10 @@ void FrameSource::pump() {
                                static_cast<const uint8_t*>(buffers_[buffer.index]) + used);
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (captured.width != lastWidth || captured.height != lastHeight ||
-                captured.fourcc != lastFourcc) {
-                // The writer changed the format under us; remember it so the
-                // characteristics stay honest for the next session.
-                __android_log_print(ANDROID_LOG_INFO, "androidbox-camera",
-                                    "loopback camera format changed to %ux%u %s", captured.width,
-                                    captured.height, fourccName(captured.fourcc).c_str());
-                if (captured.fourcc != kExpectedFourcc) {
-                    __android_log_print(ANDROID_LOG_WARN, "androidbox-camera",
-                                        "the loopback camera no longer carries %s; frames will "
-                                        "not be converted",
-                                        fourccName(kExpectedFourcc).c_str());
-                }
-                lastWidth = captured.width;
-                lastHeight = captured.height;
-                lastFourcc = captured.fourcc;
-                frame_.width = captured.width;
-                frame_.height = captured.height;
-                frame_.fourcc = captured.fourcc;
-            }
+            frame_.width = captured.width;
+            frame_.height = captured.height;
+            frame_.stride = captured.stride;
+            frame_.fourcc = captured.fourcc;
             frame_.planes = std::move(captured.planes);
             frame_.timestampNs = captured.timestampNs;
             ++frameSerial_;
@@ -367,10 +434,25 @@ void FrameSource::pump() {
     }
 }
 
-bool FrameSource::waitForFrame(Frame& out, int timeoutMs) {
+void FrameSource::cancelWait() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++waitGeneration_;
+    }
+    frameReady_.notify_all();
+}
+
+uint64_t FrameSource::cancellationGeneration() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return waitGeneration_;
+}
+
+bool FrameSource::waitForFrame(Frame& out, int timeoutMs, uint64_t generation) {
     std::unique_lock<std::mutex> lock(mutex_);
-    const bool arrived = frameReady_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
-                                              [this] { return frameSerial_ > seenSerial_; });
+    const bool arrived = frameReady_.wait_for(
+            lock, std::chrono::milliseconds(timeoutMs), [this, generation] {
+                return frameSerial_ > seenSerial_ || waitGeneration_ != generation;
+            });
     if (!arrived || frameSerial_ == seenSerial_) {
         return false;
     }

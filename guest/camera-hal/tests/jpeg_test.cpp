@@ -186,12 +186,31 @@ void testOrientationTurnsTheStoredPicture() {
     expectEq(static_cast<int>(sofWidth(strange)), 32, "an impossible angle is ignored");
 }
 
+void testRangeExpansion(const char* outputPath) {
+    constexpr uint32_t kSize = 16;
+    std::vector<uint8_t> frame(kSize * kSize * 3 / 2, 128);
+    for (uint32_t row = 0; row < kSize; ++row) {
+        for (uint32_t column = 0; column < kSize; ++column) {
+            frame[static_cast<size_t>(row) * kSize + column] =
+                    column < kSize / 2 ? 16 : 235;
+        }
+    }
+    const std::vector<uint8_t> jpeg =
+            androidbox::camera::encodeJpegYu12(frame.data(), kSize, kSize, kSize, 100);
+    expectTrue(!jpeg.empty(), "the range-check frame encodes");
+    expectTrue(writeFile((std::string(outputPath) + ".range.jpg").c_str(), jpeg),
+               "the range-check image is written");
+}
+
 int main(int argc, char** argv) {
     const char* outputPath = argc > 1 ? argv[1] : "jpeg-test.jpg";
     testStructure(640, 480, outputPath);
     testStructure(1080, 720, (std::string(outputPath) + ".wide").c_str());
     testRefusals();
     testOrientationTurnsTheStoredPicture();
+    if (argc > 1) {
+        testRangeExpansion(outputPath);
+    }
     if (failures == 0) {
         std::printf("jpeg: all checks passed (%s)\n", outputPath);
         return 0;

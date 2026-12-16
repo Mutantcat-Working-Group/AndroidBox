@@ -145,6 +145,17 @@ class HostCompiledTests(unittest.TestCase):
             self.assertLess(left, 60)
             self.assertGreater(right, 180)
 
+            # The bridge's yuv420p is limited range, while JFIF JPEG is full
+            # range. Without expansion, legal black/white become 16/235 instead
+            # of 0/255 and every photograph has crushed contrast.
+            range_path = output.with_name(output.name + ".range.jpg")
+            range_image = Image.open(range_path)
+            range_image.load()
+            range_luma = range_image.convert("L")
+            self.assertLess(range_luma.getpixel((2, 8)), 10, "limited black must reach JPEG black")
+            self.assertGreater(range_luma.getpixel((13, 8)), 245,
+                               "limited white must reach JPEG white")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,8 @@
 #include <aidl/android/hardware/camera/device/BufferRequest.h>
 #include <aidl/android/hardware/camera/device/BufferRequestStatus.h>
 #include <aidl/android/hardware/camera/device/BufferStatus.h>
+#include <aidl/android/hardware/camera/device/CameraBlob.h>
+#include <aidl/android/hardware/camera/device/CameraBlobId.h>
 #include <aidl/android/hardware/camera/device/CaptureResult.h>
 #include <aidl/android/hardware/camera/device/ErrorCode.h>
 #include <aidl/android/hardware/camera/device/ErrorMsg.h>
@@ -39,6 +41,11 @@ namespace androidbox {
 namespace camera {
 
 namespace {
+
+::ndk::ScopedAStatus internalError() {
+    return ::ndk::ScopedAStatus::fromServiceSpecificError(
+            static_cast<int32_t>(aidl::android::hardware::camera::common::Status::INTERNAL_ERROR));
+}
 
 // kHalPixelFormatYcbcr420888 now lives in streamsupport.h, next to the check
 // that decides whether a stream of that format is accepted at all. Gralloc may
@@ -76,9 +83,28 @@ bool isYuv420Format(uint32_t format) {
 }
 
 bool isRgbaFormat(uint32_t format) {
+    // RGB_888 is packed three bytes per pixel; the fill path writes RGBA8888,
+    // so accepting it would overrun the mapping.
     return format == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM ||
-           format == AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM ||
-           format == AHARDWAREBUFFER_FORMAT_R8G8B8_UNORM;
+           format == AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM;
+}
+
+bool dataspaceIsBt709(::aidl::android::hardware::graphics::common::Dataspace dataspace,
+                      uint32_t width, uint32_t height) {
+    if (dataspace == ::aidl::android::hardware::graphics::common::Dataspace::UNKNOWN) {
+        // Dataspace.aidl recommends BT.709 for YCbCr at 720p and above.
+        return static_cast<uint64_t>(width) * height >= 1280ULL * 720;
+    }
+    constexpr int32_t standardMask = 7 << 16;
+    return (static_cast<int32_t>(dataspace) & standardMask) == (1 << 16);
+}
+
+bool dataspaceIsLimited(::aidl::android::hardware::graphics::common::Dataspace dataspace) {
+    constexpr int32_t rangeMask = 7 << 27;
+    const int32_t range = static_cast<int32_t>(dataspace) & rangeMask;
+    // UNKNOWN/RANGE_UNSPECIFIED YCbCr is limited range by the dataspace
+    // contract; JFIF and BT709_FULL_RANGE explicitly select full range.
+    return range == 0 || range == (2 << 27);
 }
 
 constexpr const char* kLogTag = "androidbox-camera";
@@ -156,7 +182,20 @@ native_handle_t* makeNativeHandle(const CachedBuffer& cached) {
     handle->numFds = static_cast<int>(cached.fds.size());
     handle->numInts = static_cast<int>(cached.ints.size());
     for (size_t i = 0; i < cached.fds.size(); ++i) {
-        handle->data[i] = cached.fds[i];
+        // createFromHandle takes ownership of the descriptors in this handle.
+        // They must be duplicates: CachedBuffer still owns its copies for the
+        // request and for the buffer-id cache, and closes them when it goes away.
+        const int owned = cached.fds[i] >= 0 ? dup(cached.fds[i]) : -1;
+        if (cached.fds[i] >= 0 && owned < 0) {
+            for (size_t previous = 0; previous < i; ++previous) {
+                if (handle->data[previous] >= 0) {
+                    ::close(handle->data[previous]);
+                }
+            }
+            free(handle);
+            return nullptr;
+        }
+        handle->data[i] = owned;
     }
     for (size_t i = 0; i < cached.ints.size(); ++i) {
         handle->data[cached.fds.size() + i] = cached.ints[i];
@@ -164,11 +203,19 @@ native_handle_t* makeNativeHandle(const CachedBuffer& cached) {
     return handle;
 }
 
+int fenceFrom(const StreamBuffer& buffer) {
+    // A well-formed request carries at most one descriptor in the fence. -1
+    // means "no fence", which is what a buffer that was never written to arrives
+    // with. The fence belongs to this request even when the handle comes from
+    // the buffer-id cache.
+    for (const auto& fd : buffer.acquireFence.fds) {
+        return fd.get() >= 0 ? dup(fd.get()) : -1;
+    }
+    return -1;
+}
+
 CachedBuffer cacheFrom(const StreamBuffer& buffer) {
     CachedBuffer cached;
-    if (buffer.buffer.fds.empty()) {
-        return cached;
-    }
     cached.fds.reserve(buffer.buffer.fds.size());
     for (const auto& fd : buffer.buffer.fds) {
         // The descriptor in the request belongs to the request's parcel, so the
@@ -176,15 +223,7 @@ CachedBuffer cacheFrom(const StreamBuffer& buffer) {
         cached.fds.push_back(fd.get() >= 0 ? dup(fd.get()) : -1);
     }
     cached.ints = buffer.buffer.ints;
-    for (const auto& fd : buffer.acquireFence.fds) {
-        // A well-formed request carries at most one descriptor in the fence.
-        // -1 means "no fence", which is what a buffer that was never written to
-        // arrives with.
-        if (fd.get() >= 0) {
-            cached.acquireFenceFd = dup(fd.get());
-        }
-        break;
-    }
+    cached.acquireFenceFd = fenceFrom(buffer);
     return cached;
 }
 
@@ -315,23 +354,37 @@ CameraDeviceSession::~CameraDeviceSession() {
 ::ndk::ScopedAStatus CameraDeviceSession::close() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) {
+            return ::ndk::ScopedAStatus::ok();
+        }
         closed_ = true;
+        flushing_ = true;
+        for (auto& queued : pending_) {
+            queued.failed = true;
+            queued.errorStreamId = -1;
+        }
+        for (const auto& active : activeRequests_) {
+            active->failed = true;
+            active->errorStreamId = -1;
+        }
     }
+    // Wake an active frame wait; the worker fails that request, drains the
+    // failed queue in FIFO order, and only then exits. Closing must not leave
+    // accepted requests and their buffers unanswered in the framework.
+    frameSource_.cancelWait();
     requestReady_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
     }
     workerRunning_ = false;
     frameSource_.stop();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        bufferCache_.clear();
+        lastSettings_.clear();
+    }
     callback_.reset();
     return ::ndk::ScopedAStatus::ok();
-}
-
-bool CameraDeviceSession::streamIsSupported(
-        const ::aidl::android::hardware::camera::device::Stream& stream) const {
-    // One definition of "supported", shared with the answer ICameraDevice gives
-    // the framework before it configures anything.
-    return isStreamSupported(stream);
 }
 
 ::ndk::ScopedAStatus CameraDeviceSession::configureStreams(
@@ -339,44 +392,24 @@ bool CameraDeviceSession::streamIsSupported(
                 in_requestedConfiguration,
         std::vector<::aidl::android::hardware::camera::device::HalStream>* _aidl_return) {
     _aidl_return->clear();
-    if (in_requestedConfiguration.streams.empty()) {
-        return ::ndk::ScopedAStatus::fromServiceSpecificError(
-                static_cast<int32_t>(
-                        aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) {
+            return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                    static_cast<int32_t>(
+                            aidl::android::hardware::camera::common::Status::INTERNAL_ERROR));
+        }
     }
-    if (in_requestedConfiguration.operationMode !=
-        aidl::android::hardware::camera::device::StreamConfigurationMode::NORMAL_MODE) {
-        // Constrained high speed mode needs a fixed size and frame rate this
-        // camera cannot promise.
+    if (!isStreamConfigurationSupported(in_requestedConfiguration)) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                            "rejecting an unsupported stream configuration");
         return ::ndk::ScopedAStatus::fromServiceSpecificError(
                 static_cast<int32_t>(
                         aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
     }
 
-    int blobStreams = 0;
     std::vector<Stream> streams;
     streams.reserve(in_requestedConfiguration.streams.size());
-    for (const auto& requested : in_requestedConfiguration.streams) {
-        if (!streamIsSupported(requested)) {
-            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
-                                "rejecting a %dx%d stream of format %d", requested.width,
-                                requested.height, static_cast<int32_t>(requested.format));
-            return ::ndk::ScopedAStatus::fromServiceSpecificError(
-                static_cast<int32_t>(
-                        aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
-        }
-        const int32_t format = static_cast<int32_t>(requested.format);
-        if (format == kHalPixelFormatBlob) {
-            ++blobStreams;
-        }
-    }
-    if (blobStreams > 1) {
-        // One JPEG stream is all the encoder handles at a time.
-        return ::ndk::ScopedAStatus::fromServiceSpecificError(
-                static_cast<int32_t>(
-                        aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
-    }
-
     for (const auto& requested : in_requestedConfiguration.streams) {
         Stream stream;
         stream.id = requested.id;
@@ -384,7 +417,12 @@ bool CameraDeviceSession::streamIsSupported(
         stream.height = requested.height;
         stream.bufferSize = requested.bufferSize;
         stream.usage = requested.usage;
-        stream.dataSpace = requested.dataSpace;
+        const bool implementationDefined =
+                requested.format == PixelFormat::IMPLEMENTATION_DEFINED;
+        // IMPLEMENTATION_DEFINED gets its layout and dataspace from the HAL's
+        // override. The fill path must use that same UNKNOWN dataspace rather
+        // than an arbitrary value the caller put in the request.
+        stream.dataSpace = implementationDefined ? Dataspace::UNKNOWN : requested.dataSpace;
         const int32_t format = static_cast<int32_t>(requested.format);
         stream.isBlob = format == kHalPixelFormatBlob;
         stream.format = stream.isBlob
@@ -401,28 +439,59 @@ bool CameraDeviceSession::streamIsSupported(
                 static_cast<int64_t>(BufferUsage::CPU_WRITE_OFTEN));
         halStream.consumerUsage = BufferUsage(0);
         halStream.maxBuffers = 4;
-        halStream.overrideDataSpace = stream.isBlob ? Dataspace::JFIF : Dataspace::UNKNOWN;
+        halStream.overrideDataSpace =
+                stream.isBlob ? Dataspace::JFIF
+                              : (implementationDefined ? Dataspace::UNKNOWN
+                                                        : requested.dataSpace);
         halStream.supportOffline = false;
         _aidl_return->push_back(halStream);
     }
 
     // Requests queued against the previous configuration describe stream ids and
-    // buffers that are about to stop existing. They are answered, not dropped:
-    // an unanswered request stays in the framework's in-flight list, and the next
-    // open of the camera is then waiting for a frame that will never be reported.
-    std::deque<PendingRequest> stale;
+    // buffers that are about to stop existing. Quiesce through the worker so
+    // they are answered in FIFO order before any stream id is reused; an error
+    // reported directly here could overtake the older request the worker owns.
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stale.swap(pending_);
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (closed_) {
+            return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                    static_cast<int32_t>(
+                            aidl::android::hardware::camera::common::Status::INTERNAL_ERROR));
+        }
+        flushing_ = true;
+        for (auto& queued : pending_) {
+            queued.failed = true;
+            queued.errorStreamId = -1;
+        }
+        for (const auto& active : activeRequests_) {
+            active->failed = true;
+            active->errorStreamId = -1;
+        }
+        frameSource_.cancelWait();
+        requestReady_.notify_all();
+        flushDone_.wait(lock, [this] {
+            return pending_.empty() && activeRequests_.empty();
+        });
+        flushing_ = false;
         streams_ = std::move(streams);
         streamConfigCounter_ = in_requestedConfiguration.streamConfigCounter;
+        // Keep cached handles only for streams that survive reconfiguration;
+        // the contract retires a stream's cache when that stream is removed.
+        for (auto it = bufferCache_.begin(); it != bufferCache_.end();) {
+            const bool retained = std::any_of(
+                    streams_.begin(), streams_.end(),
+                    [&it](const Stream& stream) { return stream.id == it->first.first; });
+            if (retained) {
+                ++it;
+            } else {
+                it = bufferCache_.erase(it);
+            }
+        }
+        lastSettings_.clear();
         // A new configuration means new buffers; each stream's real layout is
         // worth logging once again.
         describedStreams_.clear();
         configured_ = true;
-    }
-    for (auto& request : stale) {
-        reportRequestError(request, -1);
     }
     return ::ndk::ScopedAStatus::ok();
 }
@@ -430,32 +499,54 @@ bool CameraDeviceSession::streamIsSupported(
 ::ndk::ScopedAStatus CameraDeviceSession::constructDefaultRequestSettings(
         ::aidl::android::hardware::camera::device::RequestTemplate in_type,
         ::aidl::android::hardware::camera::device::CameraMetadata* _aidl_return) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) {
+            return internalError();
+        }
+    }
+    using RequestTemplate = ::aidl::android::hardware::camera::device::RequestTemplate;
+    if (in_type != RequestTemplate::PREVIEW && in_type != RequestTemplate::STILL_CAPTURE &&
+        in_type != RequestTemplate::VIDEO_RECORD && in_type != RequestTemplate::VIDEO_SNAPSHOT) {
+        // MANUAL requires manual sensor/3A controls and ZSL requires a zero-
+        // shutter-lag pipeline; advertising either with automatic preview
+        // defaults would be a false promise.
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                static_cast<int32_t>(
+                        aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
+    }
     _aidl_return->metadata = buildDefaultRequestSettings(static_cast<int>(in_type), sensorWidth_,
                                                         sensorHeight_);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus CameraDeviceSession::flush() {
-    // A flushed request still counts as in-flight in the framework until it is
-    // answered, so every pending request is reported as failed before it is
-    // dropped: leaving it unanswered is what makes the framework's in-flight
-    // list grow without bound.
-    //
-    // The queue is emptied under the lock and answered outside it: a callback is
-    // a call into the framework, and making calls into the framework while
-    // holding the lock this session uses for its own bookkeeping is how a slow
-    // or re-entrant callback turns into a stalled session.
-    std::vector<PendingRequest> stale;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        while (!pending_.empty()) {
-            stale.push_back(std::move(pending_.front()));
-            pending_.pop_front();
-        }
+    // The worker is the only result producer. Mark both the queue and the
+    // request it already owns as failed, wake its frame wait, and wait until
+    // every accepted request and buffer has been returned. Requests submitted
+    // while flushing_ is set are queued as failed too, so they cannot escape
+    // after this call returns.
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (closed_) {
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                static_cast<int32_t>(
+                        aidl::android::hardware::camera::common::Status::INTERNAL_ERROR));
     }
-    for (auto& request : stale) {
-        reportRequestError(request, -1);
+    flushing_ = true;
+    for (auto& queued : pending_) {
+        queued.failed = true;
+        queued.errorStreamId = -1;
     }
+    for (const auto& active : activeRequests_) {
+        active->failed = true;
+        active->errorStreamId = -1;
+    }
+    frameSource_.cancelWait();
+    requestReady_.notify_all();
+    flushDone_.wait(lock, [this] {
+        return pending_.empty() && activeRequests_.empty();
+    });
+    flushing_ = false;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -463,6 +554,12 @@ bool CameraDeviceSession::streamIsSupported(
         ::aidl::android::hardware::common::fmq::MQDescriptor<
                 int8_t, ::aidl::android::hardware::common::fmq::SynchronizedReadWrite>*
                 _aidl_return) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) {
+            return internalError();
+        }
+    }
     // The session sends settings inline in the parcel, so no queue is offered.
     _aidl_return->grantors = {};
     _aidl_return->quantum = 0;
@@ -474,6 +571,12 @@ bool CameraDeviceSession::streamIsSupported(
         ::aidl::android::hardware::common::fmq::MQDescriptor<
                 int8_t, ::aidl::android::hardware::common::fmq::SynchronizedReadWrite>*
                 _aidl_return) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) {
+            return internalError();
+        }
+    }
     _aidl_return->grantors = {};
     _aidl_return->quantum = 0;
     _aidl_return->flags = 0;
@@ -484,6 +587,12 @@ bool CameraDeviceSession::streamIsSupported(
         const ::aidl::android::hardware::camera::device::CameraMetadata& /*in_oldSessionParams*/,
         const ::aidl::android::hardware::camera::device::CameraMetadata& /*in_newSessionParams*/,
         bool* _aidl_return) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) {
+            return internalError();
+        }
+    }
     // Session parameters never change what this camera can do.
     *_aidl_return = false;
     return ::ndk::ScopedAStatus::ok();
@@ -492,13 +601,10 @@ bool CameraDeviceSession::streamIsSupported(
 ::ndk::ScopedAStatus CameraDeviceSession::processCaptureRequest(
         const std::vector<::aidl::android::hardware::camera::device::CaptureRequest>& in_requests,
         const std::vector<::aidl::android::hardware::camera::device::BufferCache>&
-        /*in_cachesToRemove*/,
+                in_cachesToRemove,
         int32_t* _aidl_return) {
-    if (in_requests.empty()) {
-        *_aidl_return = 0;
-        return ::ndk::ScopedAStatus::ok();
-    }
-    std::vector<PendingRequest> dropped;
+    int32_t processed = 0;
+    bool malformed = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!configured_ || closed_ || callback_ == nullptr) {
@@ -511,71 +617,117 @@ bool CameraDeviceSession::streamIsSupported(
             return ::ndk::ScopedAStatus::fromServiceSpecificError(
                     static_cast<int32_t>(status));
         }
+        for (const auto& removal : in_cachesToRemove) {
+            bufferCache_.erase({removal.streamId, removal.bufferId});
+        }
+        if (in_requests.empty()) {
+            *_aidl_return = 0;
+            return ::ndk::ScopedAStatus::ok();
+        }
         for (const auto& request : in_requests) {
             PendingRequest pending;
             pending.frameNumber = request.frameNumber;
-            pending.settings = request.settings.metadata;
+            if (request.fmqSettingsSize != 0) {
+                // This session never offers a settings FMQ, so the inline
+                // metadata field is the only valid source of request settings.
+                malformed = true;
+                break;
+            }
+            if (request.settings.metadata.empty()) {
+                // CaptureRequest.aidl: an empty blob repeats the most recently
+                // submitted settings, and cannot be the first request after a
+                // configureStreams() call.
+                if (lastSettings_.empty()) {
+                    malformed = true;
+                    break;
+                }
+                pending.settings = lastSettings_;
+            } else {
+                pending.settings = request.settings.metadata;
+                lastSettings_ = pending.settings;
+            }
             pending.buffers.reserve(request.outputBuffers.size());
             for (const auto& buffer : request.outputBuffers) {
-                // The handles belong to the request's parcel, so the session
-                // takes its own copy of the descriptors before queueing it.
-                pending.buffers.emplace_back(buffer.streamId, cacheFrom(buffer));
+                CachedBuffer cached;
+                if (buffer.bufferId != 0) {
+                    const auto key = std::make_pair(buffer.streamId, buffer.bufferId);
+                    const auto found = bufferCache_.find(key);
+                    if (found != bufferCache_.end()) {
+                        // The framework sends only the id after the first use.
+                        // Copy the cached handle, but the acquire fence belongs
+                        // to this request and must be waited on again.
+                        cached = found->second;
+                        cached.acquireFenceFd = fenceFrom(buffer);
+                    } else if (!buffer.buffer.fds.empty()) {
+                        cached = cacheFrom(buffer);
+                        const int fence = cached.acquireFenceFd;
+                        cached.acquireFenceFd = -1;
+                        bufferCache_.emplace(key, cached);
+                        cached.acquireFenceFd = fence;
+                    } else {
+                        // A cache miss with no handle is malformed. Keep the
+                        // fence so the error result can hand it back unchanged.
+                        cached.acquireFenceFd = fenceFrom(buffer);
+                    }
+                } else {
+                    cached = cacheFrom(buffer);
+                }
+                pending.buffers.emplace_back(buffer.streamId, std::move(cached));
             }
             // A request may legitimately have no output targets - camera
             // applications use them to run 3A before a capture. Such a request
             // still gets a shutter and a metadata result; inventing a buffer for
             // every configured stream would report errors for buffers the
             // framework never submitted.
-            pending_.push_back(std::move(pending));
-            while (pending_.size() > kMaxPendingRequests) {
-                // The loopback device cannot keep up. Dropping a request
-                // silently is what leaves the framework's frame tracker
-                // waiting for a reply that never comes: camera2 grows its
-                // pending-frame list until the app runs out of heap and dies
-                // in FrameNumberTracker.updateCompletedFrameNumber, so the
-                // dropped request is reported as an error instead - after the
-                // lock is released, since reporting is a call into the
-                // framework.
-                dropped.push_back(std::move(pending_.front()));
-                pending_.pop_front();
+            if (flushing_) {
+                // A request racing with flush() is still pending work. Queue it
+                // as failed so the worker returns it in FIFO order before flush
+                // is allowed to return.
+                pending.failed = true;
+                pending.errorStreamId = -1;
             }
-        }
-    }
-    for (auto& request : dropped) {
-        reportRequestError(request, -1);
-    }
-    requestReady_.notify_all();
-    *_aidl_return = static_cast<int32_t>(in_requests.size());
-    return ::ndk::ScopedAStatus::ok();
-}
-
-::ndk::ScopedAStatus CameraDeviceSession::signalStreamFlush(
-        const std::vector<int32_t>& in_streamIds, int32_t /*in_streamConfigCounter*/) {
-    // Same contract as flush(): each request that leaves the queue because a
-    // stream went away has to be answered with an error, otherwise the
-    // framework keeps it in its in-flight list forever.
-    std::vector<std::pair<PendingRequest, int32_t>> stale;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (int32_t streamId : in_streamIds) {
-            for (auto it = pending_.begin(); it != pending_.end();) {
-                const bool carries = std::any_of(
-                        it->buffers.begin(), it->buffers.end(),
-                        [streamId](const std::pair<int32_t, CachedBuffer>& attached) {
-                            return attached.first == streamId;
-                        });
-                if (carries) {
-                    stale.emplace_back(std::move(*it), streamId);
-                    it = pending_.erase(it);
-                } else {
-                    ++it;
+            pending_.push_back(std::move(pending));
+            ++processed;
+            if (pending_.size() > kMaxPendingRequests) {
+                // The loopback device cannot keep up. Mark the backlog failed
+                // but leave it in FIFO order: the worker drains these without
+                // waiting for a frame, and no error path can overtake an older
+                // active request by calling the callback from this thread.
+                for (auto& queued : pending_) {
+                    queued.failed = true;
+                    queued.errorStreamId = -1;
                 }
             }
         }
     }
-    for (auto& [request, streamId] : stale) {
-        reportRequestError(request, streamId);
+    requestReady_.notify_all();
+    *_aidl_return = processed;
+    if (malformed) {
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                static_cast<int32_t>(
+                        aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
     }
+    return ::ndk::ScopedAStatus::ok();
+}
+
+::ndk::ScopedAStatus CameraDeviceSession::signalStreamFlush(
+        const std::vector<int32_t>& /*in_streamIds*/, int32_t in_streamConfigCounter) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (closed_) {
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                static_cast<int32_t>(
+                        aidl::android::hardware::camera::common::Status::INTERNAL_ERROR));
+    }
+    // The signal can arrive after the configureStreams() it belongs to. A stale
+    // generation must not touch requests from the new configuration.
+    if (in_streamConfigCounter < streamConfigCounter_) {
+        return ::ndk::ScopedAStatus::ok();
+    }
+    // This is an optional hint. Failing whole requests here would also fail
+    // buffers on streams that are not being removed, and reporting from this
+    // thread could overtake the worker's older result. configureStreams() is the
+    // quiescence point: it drains every accepted request through the worker in
+    // FIFO order before changing the stream set.
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -585,6 +737,12 @@ bool CameraDeviceSession::streamIsSupported(
         /*out_offlineSessionInfo*/,
         std::shared_ptr<::aidl::android::hardware::camera::device::ICameraOfflineSession>*
                 _aidl_return) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) {
+            return internalError();
+        }
+    }
     // Offline processing needs the HAL to keep running after the device closes.
     _aidl_return->reset();
     return ::ndk::ScopedAStatus::fromServiceSpecificError(
@@ -656,7 +814,13 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
     const int created = AHardwareBuffer_createFromHandle(
             &description, native, kHandleSemanticsDefault, &hardwareBuffer);
     if (created != 0) {
-        // Nothing took the handle over, so it is still ours.
+        // Nothing took the handle over, so its duplicated descriptors are still
+        // ours. Freeing only the structure would leak one fd per failed buffer.
+        for (int i = 0; i < native->numFds; ++i) {
+            if (native->data[i] >= 0) {
+                ::close(native->data[i]);
+            }
+        }
         free(native);
     }
     if (created != 0 || hardwareBuffer == nullptr) {
@@ -707,27 +871,76 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
     }
 
     if (stream.isBlob || format == AHARDWAREBUFFER_FORMAT_BLOB) {
+        // JPEG_QUALITY is a request control, not a constant. The template
+        // supplies 90 when the application leaves it unset.
+        int quality = settings.byteValue(ANDROID_JPEG_QUALITY, 90);
+        quality = std::min(100, std::max(1, quality));
+        // The BLOB stream's configured size is the size of the encoded picture.
+        // Scaling through a packed YU12 intermediate keeps the JPEG encoder's
+        // 4:2:0 contract and avoids returning a native-sensor image for a smaller
+        // or larger requested stream.
+        std::vector<uint8_t> scaled;
+        const uint8_t* jpegPixels = frame.planes.data();
+        uint32_t jpegWidth = frame.width;
+        uint32_t jpegHeight = frame.height;
+        uint32_t jpegStride = frame.stride;
+        bool jpegReady = frame.width == width && frame.height == height;
+        if ((width & 1) != 0 || (height & 1) != 0) {
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                "JPEG stream %d has odd dimensions %ux%u", stream.id, width,
+                                height);
+        } else if (frame.width != width || frame.height != height) {
+            scaled.resize(static_cast<size_t>(width) * height * 3 / 2);
+            Yuv420Planes destination;
+            destination.y = scaled.data();
+            destination.yRowStride = width;
+            destination.u = scaled.data() + static_cast<size_t>(width) * height;
+            destination.uRowStride = width / 2;
+            destination.uPixelStride = 1;
+            destination.v = destination.u + static_cast<size_t>(width / 2) * (height / 2);
+            destination.vRowStride = width / 2;
+            destination.vPixelStride = 1;
+            if (convertYu12ToYuv420(frame.planes.data(), frame.width, frame.height, frame.stride,
+                                    width, height, destination)) {
+                jpegPixels = scaled.data();
+                jpegWidth = width;
+                jpegHeight = height;
+                jpegStride = width;
+                jpegReady = true;
+            } else {
+                scaled.clear();
+            }
+        }
         // The application says how the sensor was held, and a HAL that ignores it
         // writes photographs on their side: a phone in portrait produces frames
         // whose memory is landscape, and every gallery then shows the picture
         // turned ninety degrees.
-        std::vector<uint8_t> jpeg = encodeJpegYu12(frame.planes.data(), frame.width, frame.height,
-                                                   frame.width, 90,
-                                                   jpegOrientationFor(settings));
-        // The framework sizes BLOB buffers from ANDROID_JPEG_MAX_SIZE, so there
-        // is always room; the check is only a guard against a broken image.
+        std::vector<uint8_t> jpeg;
+        if (jpegReady) {
+            jpeg = encodeJpegYu12(jpegPixels, jpegWidth, jpegHeight, jpegStride, quality,
+                                  jpegOrientationFor(settings));
+        }
+        // The framework sizes BLOB buffers from ANDROID_JPEG_MAX_SIZE. The JPEG
+        // starts at the beginning, but the last sizeof(CameraBlob) bytes are the
+        // transport header that tells the framework where the image ends.
         const size_t capacity = stream.bufferSize > 0
                 ? static_cast<size_t>(stream.bufferSize)
                 : static_cast<size_t>(actual.height) * actual.stride;
+        const size_t headerSize = sizeof(::aidl::android::hardware::camera::device::CameraBlob);
         void* mapped = nullptr;
-        if (!jpeg.empty() && jpeg.size() <= capacity &&
+        if (!jpeg.empty() && jpeg.size() + headerSize <= capacity &&
             lockBuffer(hardwareBuffer, duplicateFence(handle), &mapped)) {
             memcpy(mapped, jpeg.data(), jpeg.size());
+            ::aidl::android::hardware::camera::device::CameraBlob blob;
+            blob.blobId = ::aidl::android::hardware::camera::device::CameraBlobId::JPEG;
+            blob.blobSizeBytes = static_cast<int32_t>(jpeg.size());
+            memcpy(static_cast<uint8_t*>(mapped) + capacity - headerSize, &blob, headerSize);
             *bytesWritten = jpeg.size();
             ok = true;
-        } else if (jpeg.size() > capacity) {
+        } else if (jpeg.size() + headerSize > capacity) {
             __android_log_print(ANDROID_LOG_ERROR, kLogTag,
-                                "the encoded frame (%zu bytes) does not fit the %zu byte buffer",
+                                "the encoded frame (%zu bytes) plus its header does not fit "
+                                "the %zu byte buffer",
                                 jpeg.size(), capacity);
         }
     } else if (isYuv420Format(format)) {
@@ -755,8 +968,15 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
             destination.v = static_cast<uint8_t*>(planes.planes[2].data);
             destination.vRowStride = planes.planes[2].rowStride;
             destination.vPixelStride = planes.planes[2].pixelStride;
-            if (convertYu12ToYuv420(frame.planes.data(), frame.width, frame.height, frame.width,
-                                    width, height, destination)) {
+            // The webcam is limited-range BT.601. Honour an explicit BT.709 or
+            // limited-range dataspace by converting through RGB instead of
+            // copying the old YUV bytes under a new label.
+            std::vector<uint8_t> rgba(rgbaSize(width, height));
+            if (convertYu12ToRgba(frame.planes.data(), frame.width, frame.height, frame.stride,
+                                  width, height, rgba.data()) &&
+                convertRgbaToYuv420(rgba.data(), width, height,
+                                    dataspaceIsBt709(stream.dataSpace, width, height),
+                                    dataspaceIsLimited(stream.dataSpace), destination)) {
                 *bytesWritten = static_cast<size_t>(planes.planes[0].rowStride) * height +
                                 static_cast<size_t>(planes.planes[1].rowStride) * height / 2 +
                                 static_cast<size_t>(planes.planes[2].rowStride) * height / 2;
@@ -768,7 +988,7 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
         void* mapped = nullptr;
         if (lockBuffer(hardwareBuffer, duplicateFence(handle), &mapped)) {
             std::vector<uint8_t> rgba(rgbaSize(width, height));
-            if (convertYu12ToRgba(frame.planes.data(), frame.width, frame.height, frame.width,
+            if (convertYu12ToRgba(frame.planes.data(), frame.width, frame.height, frame.stride,
                                   width, height, rgba.data())) {
                 // Gralloc rows are padded; copy row by row. actual.stride is in
                 // pixels, and a mapped RGBA row is four bytes per pixel wide.
@@ -825,6 +1045,13 @@ void CameraDeviceSession::reportRequestError(const PendingRequest& request, int3
     error.set<NotifyMsg::Tag::error>(message);
     callback_->notify({error});
 
+    // A targetless request has no buffers to return. ERROR_REQUEST is sufficient
+    // to complete it; an empty CaptureResult would carry neither buffers nor
+    // metadata and is not a valid substitute for the notification.
+    if (request.buffers.empty()) {
+        return;
+    }
+
     // The error closes the frame, but not the buffer queue. Every output buffer
     // has to be returned as ERROR in the same frame number or the framework never
     // gives it back to the application's surface queue, and the next request has
@@ -847,71 +1074,123 @@ void CameraDeviceSession::reportRequestError(const PendingRequest& request, int3
     }
 }
 
+void CameraDeviceSession::finishActive(const std::shared_ptr<PendingRequest>& request) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = std::find(activeRequests_.begin(), activeRequests_.end(), request);
+    if (found != activeRequests_.end()) {
+        activeRequests_.erase(found);
+    }
+    if (activeRequests_.empty() && pending_.empty()) {
+        flushDone_.notify_all();
+    }
+}
+
 void CameraDeviceSession::workerLoop() {
     while (true) {
-        PendingRequest request;
+        std::shared_ptr<PendingRequest> request;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            requestReady_.wait(lock, [this] { return closed_ || !pending_.empty(); });
-            if (closed_) {
-                return;
+            requestReady_.wait(lock, [this] {
+                return closed_ || !pending_.empty() || !activeRequests_.empty();
+            });
+            if (activeRequests_.empty() && pending_.empty()) {
+                if (closed_) {
+                    return;
+                }
+                flushDone_.notify_all();
+                continue;
             }
-            request = std::move(pending_.front());
+            if (pending_.empty()) {
+                continue;
+            }
+            request = std::make_shared<PendingRequest>(std::move(pending_.front()));
             pending_.pop_front();
+            activeRequests_.push_back(request);
         }
         if (callback_ == nullptr) {
+            finishActive(request);
+            continue;
+        }
+
+        // Capture the cancellation generation before inspecting request state.
+        // If flush() lands between that check and waitForFrame(), the generation
+        // mismatch makes the wait return immediately instead of losing the wakeup
+        // and sleeping for a full second.
+        const uint64_t cancellationGeneration = frameSource_.cancellationGeneration();
+        bool failed = false;
+        int32_t errorStreamId = -1;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            failed = request->failed;
+            errorStreamId = request->errorStreamId;
+        }
+        if (failed) {
+            reportRequestError(*request, errorStreamId);
+            finishActive(request);
             continue;
         }
 
         FrameSource::Frame frame;
-        if (!frameSource_.waitForFrame(frame, 1000)) {
-            // Nothing has arrived from the host. The request that was being
-            // served is what never completed, not one of its buffers, and only
-            // an ERROR_REQUEST closes it in the framework's tracker.
-            //
-            // Everything already queued is going to fail in the same second, so
-            // the backlog is failed together rather than one request per timeout:
-            // the framework keeps submitting while the queue drains at one
-            // request per second, its in-flight list fills up, and the camera app
-            // is left with a device that has stopped answering.
-            std::vector<PendingRequest> stale;
-            stale.push_back(std::move(request));
+        if (!frameSource_.waitForFrame(frame, 1000, cancellationGeneration)) {
+            // Nothing arrived from the host. Fail this request and mark the
+            // backlog so the worker drains it without one timeout per frame.
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                while (!pending_.empty()) {
-                    stale.push_back(std::move(pending_.front()));
-                    pending_.pop_front();
+                request->failed = true;
+                request->errorStreamId = -1;
+                for (auto& queued : pending_) {
+                    queued.failed = true;
+                    queued.errorStreamId = -1;
                 }
             }
             __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                                "no frame arrived from %s; failing %zu queued request(s), last was "
-                                "%d",
-                                videoDevice_.c_str(), stale.size(), stale.front().frameNumber);
-            for (auto& queued : stale) {
-                reportRequestError(queued, -1);
-            }
+                                "no frame arrived from %s; failing request %d and its backlog",
+                                videoDevice_.c_str(), request->frameNumber);
+            reportRequestError(*request, -1);
+            finishActive(request);
             continue;
         }
 
-        // One frame answers every request that is waiting for it. The loopback
-        // device runs at the rate the host bridge writes frames, which is slower
-        // than the rate the framework submits requests at; handing a frame to a
-        // single request left the rest queued, and every request the queue had
-        // to drop made the framework submit another, so the queue and the
-        // framework's in-flight list grew without bound. The queue is emptied
-        // under the lock so a request submitted during delivery is served by
-        // the next frame rather than lost.
-        std::vector<PendingRequest> batch;
-        batch.push_back(std::move(request));
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            failed = request->failed;
+            errorStreamId = request->errorStreamId;
+        }
+        if (failed) {
+            reportRequestError(*request, errorStreamId);
+            finishActive(request);
+            continue;
+        }
+
+        // One frame answers every request waiting for it. The queue is moved
+        // under the lock so a request submitted during delivery is served by the
+        // next frame rather than lost. Every result is emitted by this thread,
+        // in the same order the requests were accepted.
+        std::vector<std::shared_ptr<PendingRequest>> batch;
+        batch.push_back(request);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             while (!pending_.empty()) {
-                batch.push_back(std::move(pending_.front()));
+                auto next = std::make_shared<PendingRequest>(std::move(pending_.front()));
                 pending_.pop_front();
+                activeRequests_.push_back(next);
+                batch.push_back(std::move(next));
             }
         }
-        for (auto& queued : batch) {
-            deliverFrame(frame, queued);
+        for (const auto& queued : batch) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                failed = queued->failed;
+                errorStreamId = queued->errorStreamId;
+            }
+            if (failed) {
+                reportRequestError(*queued, errorStreamId);
+            } else {
+                deliverFrame(frame, *queued);
+            }
+        }
+        for (const auto& queued : batch) {
+            finishActive(queued);
         }
     }
 }
@@ -1019,16 +1298,24 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
             ANDROID_EDGE_MODE,
             ANDROID_NOISE_REDUCTION_MODE,
             ANDROID_STATISTICS_FACE_DETECT_MODE,
+            ANDROID_JPEG_QUALITY,
+            ANDROID_JPEG_THUMBNAIL_QUALITY,
+            ANDROID_JPEG_THUMBNAIL_SIZE,
     };
     for (int32_t key : echoKeys) {
         requestSettings.copyTo(metadata, static_cast<uint32_t>(key));
     }
     metadata.addInt64(ANDROID_SENSOR_TIMESTAMP, &timestamp, 1);
-    const uint8_t aeState = ANDROID_CONTROL_AE_STATE_CONVERGED;
+    const uint8_t controlMode =
+            requestSettings.byteValue(ANDROID_CONTROL_MODE, ANDROID_CONTROL_MODE_AUTO);
+    const bool controlsOff = controlMode == ANDROID_CONTROL_MODE_OFF;
+    const uint8_t aeState =
+            controlsOff ? ANDROID_CONTROL_AE_STATE_INACTIVE : ANDROID_CONTROL_AE_STATE_CONVERGED;
     metadata.addByte(ANDROID_CONTROL_AE_STATE, &aeState, 1);
     const uint8_t afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
     metadata.addByte(ANDROID_CONTROL_AF_STATE, &afState, 1);
-    const uint8_t awbState = ANDROID_CONTROL_AWB_STATE_CONVERGED;
+    const uint8_t awbState = controlsOff ? ANDROID_CONTROL_AWB_STATE_INACTIVE
+                                         : ANDROID_CONTROL_AWB_STATE_CONVERGED;
     metadata.addByte(ANDROID_CONTROL_AWB_STATE, &awbState, 1);
     const uint8_t pipelineDepth = 4;
     metadata.addByte(ANDROID_REQUEST_PIPELINE_DEPTH, &pipelineDepth, 1);

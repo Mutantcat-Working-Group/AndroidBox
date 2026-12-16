@@ -16,6 +16,17 @@ constexpr int32_t kHalPixelFormatRgba8888 = 1;
 constexpr int32_t kHalPixelFormatBlob = 33;
 constexpr int32_t kHalPixelFormatImplementationDefined = 34;
 
+bool isSupportedYuvDataspace(
+        ::aidl::android::hardware::graphics::common::Dataspace dataspace) {
+    using Dataspace = ::aidl::android::hardware::graphics::common::Dataspace;
+    // The fill path converts BT.601 <-> BT.709 and full <-> limited range. Other
+    // primaries or transfer functions (BT.2020, P3, unadjusted matrices, ...)
+    // are not implemented and must not be accepted under a false label.
+    return dataspace == Dataspace::UNKNOWN || dataspace == Dataspace::JFIF ||
+           dataspace == Dataspace::BT601_625 || dataspace == Dataspace::BT601_525 ||
+           dataspace == Dataspace::BT709 || dataspace == Dataspace::BT709_FULL_RANGE;
+}
+
 }  // namespace
 
 bool isStreamSupported(
@@ -38,6 +49,10 @@ bool isStreamSupported(
         format != kHalPixelFormatImplementationDefined && format != kHalPixelFormatYcbcr420888) {
         return false;
     }
+    if (format == kHalPixelFormatYcbcr420888 &&
+        !isSupportedYuvDataspace(stream.dataSpace)) {
+        return false;
+    }
     for (const CameraSize& size : supportedSizes()) {
         if (size.width == static_cast<uint32_t>(stream.width) &&
             size.height == static_cast<uint32_t>(stream.height)) {
@@ -58,12 +73,24 @@ bool isStreamConfigurationSupported(
         // camera cannot promise.
         return false;
     }
+    int blobStreams = 0;
+    int processedStreams = 0;
     for (const device::Stream& stream : configuration.streams) {
         if (!isStreamSupported(stream)) {
             return false;
         }
+        if (static_cast<int32_t>(stream.format) == kHalPixelFormatBlob) {
+            ++blobStreams;
+        } else {
+            // Every non-BLOB output is converted by this HAL, including
+            // IMPLEMENTATION_DEFINED surfaces.
+            ++processedStreams;
+        }
     }
-    return true;
+    // Keep the combination query and configureStreams in agreement with
+    // android.request.maxNumOutputStreams: three total outputs in normal mode,
+    // no high-speed mode, and at most one stalling BLOB stream.
+    return configuration.streams.size() <= 3 && blobStreams <= 1 && processedStreams <= 3;
 }
 
 }  // namespace camera

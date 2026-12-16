@@ -197,6 +197,49 @@ void testDownscaleAveragesLuma() {
     }
 }
 
+// An app may ask for a preview larger than the webcam's native frame. Box
+// sampling then maps several output pixels onto the same source pixel, and some
+// integer-divided source ranges are empty. An empty range is not black: every
+// output pixel must still receive the source sample it enlarges, or the preview
+// grows black stripes exactly where the range collapsed.
+void testUpscaleFillsEveryOutputPixel() {
+    constexpr unsigned kWidth = 2;
+    constexpr unsigned kHeight = 2;
+    constexpr unsigned kOut = 4;
+    const std::vector<unsigned char> frame = makeYu12(
+            kWidth, kHeight, [](unsigned, unsigned) { return static_cast<unsigned char>(126); },
+            [](unsigned, unsigned) { return static_cast<unsigned char>(128); },
+            [](unsigned, unsigned) { return static_cast<unsigned char>(128); });
+
+    std::vector<unsigned char> yPlane(kOut * kOut, 0xff);
+    std::vector<unsigned char> uPlane(kOut * kOut / 4, 0);
+    std::vector<unsigned char> vPlane(kOut * kOut / 4, 0);
+    androidbox::camera::Yuv420Planes planes;
+    planes.y = yPlane.data();
+    planes.yRowStride = kOut;
+    planes.u = uPlane.data();
+    planes.uRowStride = kOut / 2;
+    planes.v = vPlane.data();
+    planes.vRowStride = kOut / 2;
+    expectTrue(androidbox::camera::convertYu12ToYuv420(frame.data(), kWidth, kHeight, kWidth,
+                                                       kOut, kOut, planes),
+               "upscale reports success");
+    for (unsigned char sample : yPlane) {
+        expectEq(sample, 126, "upscaled luma must not become a black gap");
+    }
+
+    std::vector<unsigned char> rgba(kOut * kOut * 4, 0);
+    expectTrue(androidbox::camera::convertYu12ToRgba(frame.data(), kWidth, kHeight, kWidth,
+                                                     kOut, kOut, rgba.data()),
+               "rgba upscale reports success");
+    for (unsigned pixel = 0; pixel < kOut * kOut; ++pixel) {
+        expectEq(rgba[pixel * 4], 128, "upscaled red");
+        expectEq(rgba[pixel * 4 + 1], 128, "upscaled green");
+        expectEq(rgba[pixel * 4 + 2], 128, "upscaled blue");
+        expectEq(rgba[pixel * 4 + 3], 255, "upscaled alpha");
+    }
+}
+
 // The RGBA path shares the same source parsing, and it is what a preview surface
 // gets when the framework hands the HAL an RGBA buffer.
 void testRgbaConversionUsesTheSameSamples() {
@@ -380,12 +423,110 @@ void testRotationTurnsThePictureClockwise() {
     expectTrue(outWidth == 4 && outHeight == 2, "an angle that is not a quarter turn is ignored");
 }
 
+void testRgbaToYuv601FullRangePrimaries() {
+    constexpr unsigned kWidth = 4;
+    constexpr unsigned kHeight = 4;
+    std::vector<unsigned char> rgba(kWidth * kHeight * 4, 0xff);
+    const unsigned char colors[4][3] = {
+            {255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}};
+    for (unsigned row = 0; row < kHeight; ++row) {
+        for (unsigned column = 0; column < kWidth; ++column) {
+            const unsigned block = (row / 2) * 2 + column / 2;
+            const size_t index = (static_cast<size_t>(row) * kWidth + column) * 4;
+            rgba[index] = colors[block][0];
+            rgba[index + 1] = colors[block][1];
+            rgba[index + 2] = colors[block][2];
+        }
+    }
+    std::vector<unsigned char> y(kWidth * kHeight, 0);
+    std::vector<unsigned char> u(kWidth * kHeight / 4, 0);
+    std::vector<unsigned char> v(kWidth * kHeight / 4, 0);
+    androidbox::camera::Yuv420Planes planes;
+    planes.y = y.data();
+    planes.yRowStride = kWidth;
+    planes.u = u.data();
+    planes.uRowStride = kWidth / 2;
+    planes.v = v.data();
+    planes.vRowStride = kWidth / 2;
+    expectTrue(androidbox::camera::convertRgbaToYuv420(rgba.data(), kWidth, kHeight, false, false,
+                                                       planes),
+               "RGBA to BT.601 reports success");
+    expectEq(y[0], 76, "BT.601 red luma");
+    expectEq(u[0], 85, "BT.601 red u");
+    expectEq(v[0], 255, "BT.601 red v");
+    expectEq(y[2], 150, "BT.601 green luma");
+    expectEq(u[1], 43, "BT.601 green u");
+    expectEq(v[1], 21, "BT.601 green v");
+    expectEq(y[8], 29, "BT.601 blue luma");
+    expectEq(u[2], 255, "BT.601 blue u");
+    expectEq(v[2], 107, "BT.601 blue v");
+    expectEq(y[10], 255, "BT.601 white luma");
+    expectEq(u[3], 128, "BT.601 white u");
+    expectEq(v[3], 128, "BT.601 white v");
+}
+
+void testRgbaToYuv709UsesThe709Matrix() {
+    constexpr unsigned kSize = 2;
+    std::vector<unsigned char> rgba(kSize * kSize * 4, 0xff);
+    for (size_t index = 0; index < rgba.size(); index += 4) {
+        rgba[index] = 255;
+        rgba[index + 1] = 0;
+        rgba[index + 2] = 0;
+    }
+    std::vector<unsigned char> y(kSize * kSize, 0);
+    std::vector<unsigned char> u(1, 0);
+    std::vector<unsigned char> v(1, 0);
+    androidbox::camera::Yuv420Planes planes;
+    planes.y = y.data();
+    planes.yRowStride = kSize;
+    planes.u = u.data();
+    planes.uRowStride = 1;
+    planes.v = v.data();
+    planes.vRowStride = 1;
+    expectTrue(androidbox::camera::convertRgbaToYuv420(rgba.data(), kSize, kSize, true, false,
+                                                       planes),
+               "RGBA to BT.709 reports success");
+    expectEq(y[0], 54, "BT.709 red luma");
+    expectEq(u[0], 99, "BT.709 red u");
+    expectEq(v[0], 255, "BT.709 red v");
+}
+
+void testRgbaToYuvLimitedRange() {
+    constexpr unsigned kSize = 2;
+    std::vector<unsigned char> rgba(kSize * kSize * 4, 0xff);
+    for (size_t index = 0; index < rgba.size(); index += 4) {
+        rgba[index] = 255;
+        rgba[index + 1] = 0;
+        rgba[index + 2] = 0;
+    }
+    std::vector<unsigned char> y(kSize * kSize, 0);
+    std::vector<unsigned char> u(1, 0);
+    std::vector<unsigned char> v(1, 0);
+    androidbox::camera::Yuv420Planes planes;
+    planes.y = y.data();
+    planes.yRowStride = kSize;
+    planes.u = u.data();
+    planes.uRowStride = 1;
+    planes.v = v.data();
+    planes.vRowStride = 1;
+    expectTrue(androidbox::camera::convertRgbaToYuv420(rgba.data(), kSize, kSize, false, true,
+                                                       planes),
+               "RGBA to limited-range YUV reports success");
+    expectEq(y[0], 81, "limited red luma");
+    expectEq(u[0], 90, "limited red u");
+    expectEq(v[0], 240, "limited red v");
+}
+
 int main(int argc, char** argv) {
     testPlanarCopyIsExact();
     testInterleavedChromaHonoursPixelStride();
     testDownscaleAveragesLuma();
+    testUpscaleFillsEveryOutputPixel();
     testRgbaConversionUsesTheSameSamples();
     testRgbaConversionFollowsTheColourMatrix();
+    testRgbaToYuv601FullRangePrimaries();
+    testRgbaToYuv709UsesThe709Matrix();
+    testRgbaToYuvLimitedRange();
     testRotationTurnsThePictureClockwise();
     testMissingPlanesAreRefused();
     if (argc > 1 && writeConvertedFrame(argv[1]) != 0) {

@@ -1,6 +1,8 @@
 // The static camera characteristics this provider reports.
 #include "characteristics.h"
 
+#include <aidl/android/hardware/camera/device/CameraBlob.h>
+
 namespace androidbox {
 namespace camera {
 
@@ -150,11 +152,23 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
     // is the model this session fills.
 
     // android.jpeg
-    const int32_t thumbnailSizes[] = {0, 0, 176, 144, 240, 144, 256, 144};
-    builder.addInt32(ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES, thumbnailSizes, 8);
-    // The framework allocates the BLOB buffers from this number, so it has to
-    // cover the worst case encoder output for the largest advertised size.
-    const int32_t jpegMaxSize = static_cast<int32_t>(sensorWidth * sensorHeight * 3 / 2) + (128 << 10);
+    // The encoder produces the main image only. Advertising nonzero thumbnail
+    // sizes would promise a thumbnail the fill path never generates.
+    const int32_t thumbnailSizes[] = {0, 0};
+    builder.addInt32(ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES, thumbnailSizes, 2);
+    // The framework allocates every BLOB buffer from this number. It must cover
+    // the largest advertised JPEG stream, not just the loopback sensor's native
+    // size, and the CameraBlob transport header lives at the end of that buffer.
+    int32_t jpegMaxSize = 0;
+    for (const CameraSize& size : sizeList()) {
+        const int32_t pixels = size.width * size.height;
+        if (pixels > jpegMaxSize) {
+            jpegMaxSize = pixels;
+        }
+    }
+    jpegMaxSize = jpegMaxSize * 3 / 2 + (128 << 10) +
+                  static_cast<int32_t>(sizeof(
+                          ::aidl::android::hardware::camera::device::CameraBlob));
     builder.addInt32(ANDROID_JPEG_MAX_SIZE, &jpegMaxSize, 1);
 
     // android.lens
@@ -182,7 +196,10 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
     builder.addInt32(ANDROID_REQUEST_PARTIAL_RESULT_COUNT, &partialResultCount, 1);
     const uint8_t pipelineDepth = 4;
     builder.addByte(ANDROID_REQUEST_PIPELINE_MAX_DEPTH, &pipelineDepth, 1);
-    const int32_t maxOutputStreams[3] = {0, 3, 1};
+    // android.request.maxNumOutputStreams is [normal-mode maximum,
+    // constrained-high-speed maximum, maximum stalling streams]. This provider
+    // handles three outputs in normal mode, no high-speed mode, and one BLOB.
+    const int32_t maxOutputStreams[3] = {3, 0, 1};
     builder.addInt32(ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS, maxOutputStreams, 3);
     const int32_t maxInputStreams = 0;
     builder.addInt32(ANDROID_REQUEST_MAX_NUM_INPUT_STREAMS, &maxInputStreams, 1);
@@ -345,7 +362,6 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
         ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE,
         ANDROID_SENSOR_ORIENTATION,
         ANDROID_SHADING_AVAILABLE_MODES,
-        ANDROID_STATISTICS_FACE_DETECT_MODE,
         ANDROID_STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES,
         ANDROID_STATISTICS_INFO_AVAILABLE_HOT_PIXEL_MAP_MODES,
         ANDROID_STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES,
@@ -392,15 +408,17 @@ std::vector<uint8_t> buildDefaultRequestSettings(int templateType, uint32_t sens
     // The template the framework asks for says what the app is doing, and 3A
     // behaves differently for a still capture than it does for a preview, so the
     // intent is derived rather than left at PREVIEW for everything but stills.
-    // AIDL RequestTemplate: PREVIEW 1, STILL_CAPTURE 2, VIDEO_RECORD 3, MANUAL 4,
-    // ZERO_SHUTTER_LAG 5 - the last one is not supported by this provider, so it
-    // is answered with the preview intent, which is what its fallback expects.
+    // AIDL RequestTemplate: PREVIEW 1, STILL_CAPTURE 2, VIDEO_RECORD 3,
+    // VIDEO_SNAPSHOT 4, ZERO_SHUTTER_LAG 5, MANUAL 6. ZERO_SHUTTER_LAG is not
+    // supported by this provider, so it keeps the preview intent.
     uint8_t intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
     if (templateType == 2) {
         intent = ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE;
     } else if (templateType == 3) {
         intent = ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD;
     } else if (templateType == 4) {
+        intent = ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT;
+    } else if (templateType == 6) {
         intent = ANDROID_CONTROL_CAPTURE_INTENT_MANUAL;
     }
     builder.addByte(ANDROID_CONTROL_CAPTURE_INTENT, &intent, 1);

@@ -1541,3 +1541,79 @@ request made before configuration (`ILLEGAL_ARGUMENT`) from one made after close
 
 A test keeps the AIDL-facing sources free of generic exceptions, so a future
 method cannot quietly reintroduce an error the camera service cannot classify.
+
+## The External Camera Contract, End To End (2026-12-16)
+
+A read-only audit of the checked-in AIDL found defects that only appear when the
+framework reuses a buffer, flushes a session, changes a stream, or asks for a
+non-default photograph. They were fixed together because they share the same
+request lifecycle:
+
+- `StreamBuffer.bufferId` references are now cached by `(streamId, bufferId)`.
+  The first handle is retained, later id-only requests copy it, per-request
+  acquire fences are still honoured, `cachesToRemove` is applied, and removing a
+  stream or closing the session retires its cache.
+- The worker is now the only thread that calls `processCaptureResult`. Normal
+  results and errors therefore cannot race or overtake an older frame. Queue
+  overflow marks the backlog failed in place instead of reporting a newer error
+  ahead of the request the worker already owns.
+- `flush()`, `configureStreams()` and `close()` mark both queued and worker-owned
+  requests failed, wake an interrupted frame wait, and wait for the worker to
+  return every accepted request and buffer. A cancellation generation is captured
+  before the worker checks request state, closing the lost-wakeup window where a
+  flush could otherwise still sleep for the full frame timeout.
+- `signalStreamFlush()` ignores stale configuration generations. It no longer
+  turns a hint about one stream into `ERROR_REQUEST` for every stream in the
+  request; `configureStreams()` is the ordered quiescence point.
+- Empty request settings repeat the last submitted settings, the first empty
+  request after configuration is rejected, nonzero FMQ settings are rejected
+  because this session offers no FMQ, and targetless errors stop after
+  `ERROR_REQUEST` instead of emitting an empty result.
+- Every session method except `close()` and `repeatingRequestEnd()` rejects calls
+  after close with `INTERNAL_ERROR`. Unsupported MANUAL, ZSL and vendor templates
+  now return `ILLEGAL_ARGUMENT` instead of automatic preview defaults.
+- The stream-combination query and `configureStreams()` share one rule again. It
+  enforces the advertised normal-mode limit of three total outputs and one BLOB.
+  `ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS` is `[3, 0, 1]`: three normal-mode
+  outputs, no constrained-high-speed outputs, one stalling stream.
+
+The frame path was hardened at the same time. V4L2 `bytesperline` is carried in
+`Frame::stride` and used by JPEG, YUV and RGBA conversion. Any width, height,
+fourcc or stride change requeues the dequeued buffer and reconnects before it is
+converted; a smaller format is just as unsafe as a larger one. Non-YU12, odd, short
+and out-of-range frames are rejected instead of being read as planar YU12.
+`munmap()` uses each buffer's queried length rather than zero, and reconnecting
+retires an unpublished frame so old planes cannot be relabelled with a new format.
+
+Still capture now reads `ANDROID_JPEG_QUALITY` as the byte tag it is, scales to the
+configured BLOB stream dimensions before encoding, and writes the CameraBlob
+transport header. The bridge's `yuv420p` is limited-range BT.601 while JFIF JPEG is
+full-range, so the encoder expands Y 16..235 and Cb/Cr 16..240 before the DCT; a
+decoded black/white check guards against crushed contrast. The characteristics
+advertise only the zero thumbnail size, because the encoder has no thumbnail path.
+JPEG request controls are echoed in the result, and `CONTROL_MODE_OFF` reports
+AE/AWB INACTIVE rather than CONVERGED.
+
+YUV output no longer merely relabels the webcam's limited-range BT.601 bytes. It
+converts through RGB to the requested BT.601/BT.709 matrix and full/limited range;
+UNKNOWN uses the dataspace recommendation of BT.709 at 720p and above. Host C++
+checks cover the primary colours in BT.601, BT.709 and limited range. RGB_888 is
+no longer accepted by the four-byte RGBA writer, which would overrun it.
+
+Finally, upscaling no longer leaves black stripes: when several output pixels map
+to one source pixel, the source range is forced to contain at least one sample in
+both the YUV and RGBA converters.
+
+Verification for this round:
+
+- `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -p
+  "test_*.py"`: 545 tests, OK (one Windows-only test skipped).
+- `tests.test_camera_hal_host` plus `tests.test_camera_hal`: 68 tests, OK; this
+  compiles and runs the host-side pixel, metadata and JPEG checks.
+- `ANDROIDBOX_HAL_SKIP_DOWNLOADS=1 bash guest/camera-hal/build.sh`: NDK r26c build
+  succeeded with no reported compiler warnings.
+- `.venv/bin/python -m ruff check .`: no findings.
+
+No guest was booted for these checks. Live provider enumeration and a real camera
+application receiving frames remain the acceptance test; the command for that
+evidence is still `python3 scripts/camera_report.py --save camera.txt`.

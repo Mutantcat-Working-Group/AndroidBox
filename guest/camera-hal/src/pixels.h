@@ -44,6 +44,13 @@ struct Yuv420Planes {
 bool convertYu12ToYuv420(const uint8_t* yu12, uint32_t width, uint32_t height, uint32_t stride,
                          uint32_t outWidth, uint32_t outHeight, const Yuv420Planes& planes);
 
+// Converts tightly packed RGBA8888 into YUV 4:2:0. The source webcam is limited-range
+// BT.601, but an explicit stream may ask for BT.709 or limited-range YUV; going
+// through RGB lets the output honour that dataspace instead of merely relabelling
+// the old bytes. Chroma is the average of each 2x2 block.
+bool convertRgbaToYuv420(const uint8_t* rgba, uint32_t width, uint32_t height, bool bt709,
+                        bool limitedRange, const Yuv420Planes& planes);
+
 // Rotates a packed YU12 frame clockwise by 0, 90, 180 or 270 degrees.
 //
 // A camera application sets ANDROID_JPEG_ORIENTATION to say how the sensor was

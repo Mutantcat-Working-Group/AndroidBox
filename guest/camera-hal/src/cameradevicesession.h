@@ -21,6 +21,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -131,10 +132,16 @@ private:
         // One entry per output stream the framework attached a buffer for.
         std::vector<std::pair<int32_t, CachedBuffer>> buffers;
         std::vector<uint8_t> settings;
+        // Set by flush/reconfiguration/queue pressure. The worker is the only
+        // thread that reports results, so it can fail this request in FIFO order
+        // instead of letting an error path overtake an older active frame.
+        bool failed = false;
+        int32_t errorStreamId = -1;
     };
 
     // Frame delivery.
     void workerLoop();
+    void finishActive(const std::shared_ptr<PendingRequest>& request);
     void deliverFrame(const FrameSource::Frame& frame, PendingRequest& request);
     bool fillStreamBuffer(const Stream& stream, const CachedBuffer& handle,
                           const MetadataView& settings,
@@ -149,7 +156,6 @@ private:
 
     // Stream bookkeeping.
     const Stream* findStream(int32_t id) const;
-    bool streamIsSupported(const ::aidl::android::hardware::camera::device::Stream& stream) const;
 
     std::string videoDevice_;
     uint32_t sensorWidth_;
@@ -158,7 +164,19 @@ private:
     std::shared_ptr<aidl::android::hardware::camera::device::ICameraDeviceCallback> callback_;
     std::mutex mutex_;
     std::condition_variable requestReady_;
+    std::condition_variable flushDone_;
     std::deque<PendingRequest> pending_;
+    // The worker owns requests from the moment it leaves pending_ until their
+    // results are delivered. flush()/close() mark these failed and wait for the
+    // vector to empty, so no late result can escape after quiescence.
+    std::vector<std::shared_ptr<PendingRequest>> activeRequests_;
+    bool flushing_ = false;
+    // StreamBuffer.aidl: the first submission carries a handle, later ones carry
+    // only bufferId. The mapping lives until the stream is removed or close().
+    std::map<std::pair<int32_t, int64_t>, CachedBuffer> bufferCache_;
+    // CaptureRequest.aidl: an empty settings blob repeats the most recently
+    // submitted request. It is cleared by every successful configureStreams().
+    std::vector<uint8_t> lastSettings_;
     bool closed_ = false;
     bool configured_ = false;
     int32_t streamConfigCounter_ = 0;

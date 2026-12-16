@@ -10,7 +10,7 @@ namespace camera {
 
 namespace {
 
-// Full range BT.601 YUV to RGB, the conversion the host's webcam frames use.
+// Limited-range BT.601 YUV to RGB, the conversion the host's webcam frames use.
 inline void yuvToRgba(uint8_t y, uint8_t u, uint8_t v, uint8_t* out) {
     const int c = static_cast<int>(y) - 16;
     const int d = static_cast<int>(u) - 128;
@@ -22,6 +22,33 @@ inline void yuvToRgba(uint8_t y, uint8_t u, uint8_t v, uint8_t* out) {
     out[1] = static_cast<uint8_t>(std::min(255, std::max(0, g)));
     out[2] = static_cast<uint8_t>(std::min(255, std::max(0, b)));
     out[3] = 0xff;
+}
+
+inline uint8_t clampByte(int value) {
+    return static_cast<uint8_t>(std::min(255, std::max(0, value)));
+}
+
+// Full-range RGB -> YUV. The chroma denominators differ between BT.601 and
+// BT.709, which is the whole reason a BT.709 stream cannot just reuse BT.601
+// bytes with a different dataspace label.
+inline void rgbToYuvFull(int r, int g, int b, bool bt709, int* y, int* u, int* v) {
+    if (bt709) {
+        *y = (13933 * r + 46871 * g + 4732 * b + 32768) >> 16;
+        *u = ((b - *y) * 35325 + 128 * 65536 + 32768) >> 16;
+        *v = ((r - *y) * 41610 + 128 * 65536 + 32768) >> 16;
+    } else {
+        *y = (19595 * r + 38470 * g + 7471 * b + 32768) >> 16;
+        *u = ((b - *y) * 36962 + 128 * 65536 + 32768) >> 16;
+        *v = ((r - *y) * 46727 + 128 * 65536 + 32768) >> 16;
+    }
+}
+
+inline uint8_t limitedY(int y) {
+    return clampByte((16 * 255 + 219 * y + 127) / 255);
+}
+
+inline uint8_t limitedChroma(int value) {
+    return clampByte((128 * 255 + 224 * (value - 128) + 127) / 255);
 }
 
 }  // namespace
@@ -42,11 +69,15 @@ bool convertYu12ToRgba(const uint8_t* yu12, uint32_t width, uint32_t height, uin
         // Box sampling over the source rows that map onto this output row keeps
         // a downscaled frame from dropping most of the detail.
         const uint32_t firstRow = row * height / outHeight;
-        const uint32_t lastRow = (row + 1) * height / outHeight;
+        // When the output is larger than the source, several output pixels map
+        // onto the same source pixel and the integer-divided range can be empty.
+        // An empty range means "enlarge this sample", not "write black".
+        const uint32_t lastRow = std::max(firstRow + 1, (row + 1) * height / outHeight);
         uint8_t* out = rgba + static_cast<size_t>(row) * outWidth * 4;
         for (uint32_t column = 0; column < outWidth; ++column) {
             const uint32_t firstColumn = column * width / outWidth;
-            const uint32_t lastColumn = (column + 1) * width / outWidth;
+            const uint32_t lastColumn =
+                    std::max(firstColumn + 1, (column + 1) * width / outWidth);
             uint32_t ySum = 0;
             uint32_t yCount = 0;
             for (uint32_t sourceRow = firstRow; sourceRow < lastRow; ++sourceRow) {
@@ -89,11 +120,15 @@ bool convertYu12ToYuv420(const uint8_t* yu12, uint32_t width, uint32_t height, u
     // downscaled preview keeps the detail a nearest neighbour would drop.
     for (uint32_t row = 0; row < outHeight; ++row) {
         const uint32_t firstRow = row * height / outHeight;
-        const uint32_t lastRow = (row + 1) * height / outHeight;
+        // When the output is larger than the source, several output pixels map
+        // onto the same source pixel and the integer-divided range can be empty.
+        // An empty range means "enlarge this sample", not "write black".
+        const uint32_t lastRow = std::max(firstRow + 1, (row + 1) * height / outHeight);
         uint8_t* out = planes.y + static_cast<size_t>(row) * planes.yRowStride;
         for (uint32_t column = 0; column < outWidth; ++column) {
             const uint32_t firstColumn = column * width / outWidth;
-            const uint32_t lastColumn = (column + 1) * width / outWidth;
+            const uint32_t lastColumn =
+                    std::max(firstColumn + 1, (column + 1) * width / outWidth);
             uint32_t ySum = 0;
             uint32_t yCount = 0;
             for (uint32_t sourceRow = firstRow; sourceRow < lastRow; ++sourceRow) {
@@ -128,6 +163,55 @@ bool convertYu12ToYuv420(const uint8_t* yu12, uint32_t width, uint32_t height, u
     return true;
 }
 
+
+bool convertRgbaToYuv420(const uint8_t* rgba, uint32_t width, uint32_t height, bool bt709,
+                        bool limitedRange, const Yuv420Planes& planes) {
+    if (rgba == nullptr || width == 0 || height == 0 || planes.y == nullptr ||
+        planes.u == nullptr || planes.v == nullptr) {
+        return false;
+    }
+    const uint32_t chromaWidth = (width + 1) / 2;
+    const uint32_t chromaHeight = (height + 1) / 2;
+    for (uint32_t chromaRow = 0; chromaRow < chromaHeight; ++chromaRow) {
+        for (uint32_t chromaColumn = 0; chromaColumn < chromaWidth; ++chromaColumn) {
+            int uSum = 0;
+            int vSum = 0;
+            int count = 0;
+            for (uint32_t dy = 0; dy < 2; ++dy) {
+                const uint32_t row = chromaRow * 2 + dy;
+                if (row >= height) {
+                    break;
+                }
+                for (uint32_t dx = 0; dx < 2; ++dx) {
+                    const uint32_t column = chromaColumn * 2 + dx;
+                    if (column >= width) {
+                        break;
+                    }
+                    const uint8_t* pixel =
+                            rgba + (static_cast<size_t>(row) * width + column) * 4;
+                    int y = 0;
+                    int u = 0;
+                    int v = 0;
+                    rgbToYuvFull(pixel[0], pixel[1], pixel[2], bt709, &y, &u, &v);
+                    planes.y[static_cast<size_t>(row) * planes.yRowStride + column] =
+                            limitedRange ? limitedY(y) : clampByte(y);
+                    uSum += u;
+                    vSum += v;
+                    ++count;
+                }
+            }
+            const int u = count != 0 ? uSum / count : 128;
+            const int v = count != 0 ? vSum / count : 128;
+            planes.u[static_cast<size_t>(chromaRow) * planes.uRowStride +
+                     chromaColumn * planes.uPixelStride] =
+                    limitedRange ? limitedChroma(u) : clampByte(u);
+            planes.v[static_cast<size_t>(chromaRow) * planes.vRowStride +
+                     chromaColumn * planes.vPixelStride] =
+                    limitedRange ? limitedChroma(v) : clampByte(v);
+        }
+    }
+    return true;
+}
 
 void rotateYu12(const uint8_t* yu12, uint32_t width, uint32_t height, uint32_t stride,
                 int32_t degrees, std::vector<uint8_t>* rotated, uint32_t* rotatedWidth,
