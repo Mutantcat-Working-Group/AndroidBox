@@ -1255,3 +1255,29 @@ With those two fixed, the locally built Apple Silicon installer was produced wit
 the CI recipe and the bundled provider verified inside the mounted image:
 `AndroidBox-1.1.20261120-macOS-arm64.dmg`, 273 MB, ELF class 2, built from
 `211b9a4`.
+
+## Three Contracts Re-Read Rather Than Assumed (2026-12-16)
+
+Before hunting further, three things the provider depends on were checked against
+the checked-in AIDL and the guest's own mount code instead of being remembered:
+
+- **The vendor overlay is consumed.** `provision.sh` installs the provider into
+  `/var/lib/androidbox/overlay/vendor`, and `tools/helpers/images.py` mounts an
+  overlay with `overlay/vendor` as a lower directory over the container's
+  `rootfs/vendor`. The paths line up because `tools.config.defaults["work"]` is
+  `/var/lib/androidbox`, so the install is not inert - worth confirming, because
+  a provider that lands nowhere looks exactly like a provider that is broken.
+- **`CaptureResult.result` carries only serialized metadata.** `CameraMetadata`
+  has a single `metadata` byte array in this AIDL version; there is no `settings`
+  field to fill in and the result the session builds is complete.
+- **A missing release fence is legal.** `StreamBuffer.aidl` says the HAL must
+  either set a valid release fence or leave it null to transfer ownership
+  immediately on `processCaptureResult`. The session fills buffers with CPU
+  writes and unlocks them before returning the result, so null is right rather
+  than an omission.
+
+One diagnostic was added instead of a fix: the first time a stream is filled, the
+provider logs what was asked for against what the framework actually allocated -
+`stream 0: asked for 640x480 format 0x23; the buffer is 640x480 format 0x23
+stride 640, 1 layer(s)`. A black preview is nearly always those two disagreeing,
+and until now neither side of the comparison was in the log.

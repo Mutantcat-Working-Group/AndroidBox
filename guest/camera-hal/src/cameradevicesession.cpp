@@ -372,6 +372,9 @@ bool CameraDeviceSession::streamIsSupported(
         std::lock_guard<std::mutex> lock(mutex_);
         streams_ = std::move(streams);
         streamConfigCounter_ = in_requestedConfiguration.streamConfigCounter;
+        // A new configuration means new buffers; each stream's real layout is
+        // worth logging once again.
+        describedStreams_.clear();
         configured_ = true;
     }
     return ::ndk::ScopedAStatus::ok();
@@ -592,6 +595,22 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
     AHardwareBuffer_describe(hardwareBuffer, &actual);
     const uint32_t width = static_cast<uint32_t>(stream.width);
     const uint32_t height = static_cast<uint32_t>(stream.height);
+
+    // One line per stream, once: what was asked for against what the framework
+    // actually allocated. A preview that stays black is nearly always one of
+    // these two disagreeing - a YUV surface filled as RGBA, a stride that is not
+    // the width, a size the app did not ask for - and neither side logs the
+    // other, so this is the only place the comparison exists.
+    if (std::find(describedStreams_.begin(), describedStreams_.end(), stream.id) ==
+        describedStreams_.end()) {
+        describedStreams_.push_back(stream.id);
+        __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                            "stream %d: asked for %ux%u format 0x%x; the buffer is %ux%u "
+                            "format 0x%x stride %u, %u layer(s)",
+                            stream.id, width, height, static_cast<uint32_t>(stream.format),
+                            actual.width, actual.height, actual.format, actual.stride,
+                            actual.layers);
+    }
 
     // An IMPLEMENTATION_DEFINED stream says nothing about its layout: the
     // framework picks the gralloc format, and for a CPU-filled camera stream

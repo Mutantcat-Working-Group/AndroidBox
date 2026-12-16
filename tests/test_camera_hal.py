@@ -334,6 +334,21 @@ class CameraHalDeployTests(unittest.TestCase):
                                 "kHalPixelFormatYcbcr420888"):
             self.assertIn(format_constant, support)
 
+    def test_each_stream_reports_the_buffer_the_framework_really_allocated(self):
+        """What was asked for against what was allocated, once per stream.
+
+        A preview that stays black is nearly always those two disagreeing - a YUV
+        surface filled as RGBA, a stride that is not the width - and neither the
+        framework nor the app logs the other side, so the HAL has to say both.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        self.assertIn("AHardwareBuffer_describe(hardwareBuffer, &actual)", session)
+        self.assertIn("asked for %ux%u format 0x%x", session)
+        self.assertIn("the buffer is %ux%u", session)
+        # Once per stream, and again after a reconfiguration.
+        self.assertIn("describedStreams_.push_back(stream.id)", session)
+        self.assertIn("describedStreams_.clear()", session)
+
     def test_provider_registers_the_declared_service_name(self):
         provider = (HAL / "src" / "cameraprovider.h").read_text(encoding="utf-8")
         names = re.findall(r'kServiceName\s*=\s*"([^"]+)"', provider)

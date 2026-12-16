@@ -169,6 +169,8 @@ private:
     // Counts the frames handed to the framework so the per-frame log can be
     // thinned out; see deliverFrame.
     int64_t deliveredFrames_ = 0;
+    // Stream ids whose real buffer layout has already been logged once.
+    std::vector<int32_t> describedStreams_;
 
     std::vector<Stream> streams_;
     FrameSource frameSource_;
