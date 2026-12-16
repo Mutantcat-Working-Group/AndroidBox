@@ -1185,3 +1185,13 @@ parsed all 54 metadata entries - so changing layout the camera initialisation
 already accepts is not worth the risk of a regression that would be invisible
 without a guest to test in. It is the first thing to revisit if frame rate
 handling turns out to be wrong.
+
+## Request Templates (2026-12-16)
+
+A third defect of the same family, found by reading the settings builder against
+the templates the framework asks for: only `STILL_CAPTURE` got a capture intent
+of its own, so a `VIDEO_RECORD` request was answered with the preview intent and
+a `MANUAL` one was answered with it too. 3A treats a recording differently from a
+viewfinder, so the intent is now derived per template, with `PREVIEW` as the
+default and `ZERO_SHUTTER_LAG` - a capability this provider does not advertise -
+left on that default rather than claimed.
