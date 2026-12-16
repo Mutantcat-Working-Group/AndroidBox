@@ -1195,3 +1195,14 @@ a `MANUAL` one was answered with it too. 3A treats a recording differently from 
 viewfinder, so the intent is now derived per template, with `PREVIEW` as the
 default and `ZERO_SHUTTER_LAG` - a capability this provider does not advertise -
 left on that default rather than claimed.
+
+## Per-Frame Logging Is Thinned Out (2026-12-16)
+
+The provider logged two debug lines per request. At a preview's thirty frames a
+second that is sixty lines a second, which rolls logcat's ring buffer inside a
+minute and buries the one line that matters when no picture appears - the app's
+or the framework's own error. Both per-frame lines now share a counter: the first
+five frames are logged one by one, because that is where an opening failure
+shows, and after that one line every sixty frames reports that the session is
+still delivering without the flood. An error from `processCaptureResult` is not
+throttled; failures are always worth a line.

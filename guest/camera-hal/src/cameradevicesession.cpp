@@ -798,8 +798,17 @@ void CameraDeviceSession::workerLoop() {
 }
 
 void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingRequest& request) {
-    __android_log_print(ANDROID_LOG_DEBUG, kLogTag, "request %d got a %dx%d frame",
-                        request.frameNumber, frame.width, frame.height);
+    // A preview runs at thirty frames a second, so logging every request fills
+    // logcat within the minute and buries whatever the app and the framework are
+    // saying. The first few frames are logged one by one - that is where an
+    // opening failure shows up - and after that one line every two seconds keeps
+    // a long run visibly alive without the flood.
+    ++deliveredFrames_;
+    if (deliveredFrames_ <= 5 || deliveredFrames_ % 60 == 0) {
+        __android_log_print(ANDROID_LOG_DEBUG, kLogTag, "request %d got a %dx%d frame (%lld delivered)",
+                            request.frameNumber, frame.width, frame.height,
+                            static_cast<long long>(deliveredFrames_));
+    }
 
     // The shutter comes first: the framework times the request from here. One
     // frame can answer several requests, so the timestamp is advanced by a tick
@@ -908,7 +917,9 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
     if (!returned.isOk()) {
         __android_log_print(ANDROID_LOG_ERROR, kLogTag, "returning a frame failed: %s",
                             returned.getDescription().c_str());
-    } else {
+    } else if (deliveredFrames_ <= 5 || deliveredFrames_ % 60 == 0) {
+        // Thinned out the same way as the frame line above: one line per request
+        // at thirty frames a second buries everything else in logcat.
         __android_log_print(ANDROID_LOG_DEBUG, kLogTag, "request %d returned %zu buffers",
                             request.frameNumber, bufferCount);
     }

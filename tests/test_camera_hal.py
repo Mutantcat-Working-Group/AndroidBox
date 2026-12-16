@@ -289,6 +289,22 @@ class CameraHalDeployTests(unittest.TestCase):
         # not claim the ZSL intent either; the preview intent is its fallback.
         self.assertNotIn("ANDROID_CONTROL_CAPTURE_INTENT_ZERO_SHUTTER_LAG", body)
 
+    def test_per_frame_logging_is_thinned_out(self):
+        """A preview runs at thirty frames a second.
+
+        Two debug lines per request fill logcat inside a minute, and the flood
+        buries the app's own errors - the ones that say why no picture appears.
+        Both per-frame lines therefore go through the same counter, which keeps
+        the first frames (where an opening failure shows) and then reports one
+        frame every two seconds.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        self.assertIn("++deliveredFrames_", session)
+        throttled = session.count("deliveredFrames_ % 60 == 0")
+        self.assertEqual(throttled, 2,
+                         "both the frame line and the returned-buffers line need the counter")
+        self.assertIn("deliveredFrames_ <= 5", session)
+
     def test_provider_registers_the_declared_service_name(self):
         provider = (HAL / "src" / "cameraprovider.h").read_text(encoding="utf-8")
         names = re.findall(r'kServiceName\s*=\s*"([^"]+)"', provider)

@@ -166,6 +166,9 @@ private:
     // several requests, so each of them gets its own tick instead of sharing the
     // frame's.
     int64_t lastDeliveredTimestampNs_ = 0;
+    // Counts the frames handed to the framework so the per-frame log can be
+    // thinned out; see deliverFrame.
+    int64_t deliveredFrames_ = 0;
 
     std::vector<Stream> streams_;
     FrameSource frameSource_;
