@@ -298,8 +298,22 @@ systemctl reboot
 """
 
 
+# Build products that belong to the machine that built the provider, not to the
+# guest: the NDK download cache is gigabytes, and the object files and generated
+# AIDL stubs are rebuilt by nobody because the provider is installed as a binary.
+_PAYLOAD_SKIP_PREFIXES = ("androidbox/guest/camera-hal/.deps",
+                          "androidbox/guest/camera-hal/build/obj",
+                          "androidbox/guest/camera-hal/build/gen")
+
+
 def _skip_caches(info):
     if "__pycache__" in info.name or info.name.endswith((".pyc", ".pyo")):
+        return None
+    if info.name.startswith(_PAYLOAD_SKIP_PREFIXES):
+        # A packaging machine that built the provider keeps its NDK cache next to
+        # it. Shipping it would put two gigabytes into the seed ISO, which the
+        # guest then unpacks on first boot - and nothing in the guest ever reads
+        # it. The provider binary itself stays: it is what provision.sh installs.
         return None
     info.uid = info.gid = 0
     info.uname = info.gname = "root"

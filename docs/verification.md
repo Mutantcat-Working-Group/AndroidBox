@@ -1223,3 +1223,35 @@ question by it, so the two can no longer disagree. The format constants the
 session used to keep privately moved there with it; the one it still needs for
 the fill path stayed behind, and the dead copy the compiler pointed at was
 removed rather than silenced.
+
+## The Build Cache Is Not The Guest's (2026-12-16)
+
+The provider's build directory holds two things that belong to the machine that
+built it: the NDK download cache under `.deps`, which is gigabytes, and the
+object files and generated AIDL stubs under `build/`. Both used to travel.
+
+- `packaging/desktop.spec` collected the checkout's `guest` tree directly, so a
+  packaging run on a machine where the provider had been built bundled the NDK
+  cache into the application: the local DMG came out at 2.2 GB against the
+  273 MB it is without it. The tree is now staged through
+  `scripts/runtime_payload.stage_guest_tree`, which drops `.deps`, `obj`, `gen`
+  and `__pycache__` and keeps everything `provision.sh` installs.
+- `androidbox/seed.py` writes the same tree into the seed ISO on every launch,
+  and its filter only dropped `__pycache__`. With the cache present the payload
+  took minutes to build - a hang, from the caller's side - and the guest then
+  unpacked gigabytes it never reads. The filter now prunes the same paths, and
+  building the payload archive went from over five minutes to under a second on
+  the machine that had built the provider.
+
+CI never showed either symptom only because its packaging job downloads the
+provider binary as an artifact and never has a `.deps` directory to ship. That is
+a coincidence of the pipeline, not a property of the code.
+
+`tests/test_packaging_payload.py` holds the staging helper to that shape and
+`tests/test_seed.py` checks the archive leaves the caches behind while keeping
+the provider binary.
+
+With those two fixed, the locally built Apple Silicon installer was produced with
+the CI recipe and the bundled provider verified inside the mounted image:
+`AndroidBox-1.1.20261120-macOS-arm64.dmg`, 273 MB, ELF class 2, built from
+`211b9a4`.

@@ -95,6 +95,34 @@ def collect_adb(directory, system=None):
     return binaries, data
 
 
+def stage_guest_tree(root, staging):
+    """Copy the in-guest payload without the caches of whoever built it.
+
+    The guest tree carries provision.sh, the vendored binder sources and the
+    camera provider binary. It can also carry the provider's NDK download cache
+    and its object files, which belong to the machine that built it: a packaging
+    run on a machine where the provider was built would otherwise ship gigabytes
+    of toolchain the guest never reads, and the seed ISO built from that payload
+    would spend minutes unpacking it on first boot.
+    """
+    source = Path(root) / "guest"
+    staged = Path(staging) / "guest"
+
+    def ignored(directory, names):
+        skipped = set()
+        for name in names:
+            if name in {"__pycache__", ".deps"}:
+                skipped.add(name)
+            elif name in {"obj", "gen"} and Path(directory).name == "build":
+                skipped.add(name)
+        return skipped
+
+    if staged.exists():
+        shutil.rmtree(staged)
+    shutil.copytree(source, staged, ignore=ignored, symlinks=True)
+    return str(staged), "guest"
+
+
 def stage_images_disk(images_raw, arch, staging):
     """Return the (source, destination) pair that ships the guest image disk.
 

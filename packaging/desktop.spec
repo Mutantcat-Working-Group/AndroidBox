@@ -10,7 +10,8 @@ from PyInstaller.utils.hooks import collect_data_files
 root = Path(SPECPATH).parent
 sys.path.insert(0, str(root))
 from scripts.release_metadata import validate_versions, windows_version
-from scripts.runtime_payload import collect_adb, collect_qemu, stage_images_disk
+from scripts.runtime_payload import (collect_adb, collect_qemu, stage_guest_tree,
+                                      stage_images_disk)
 
 version = validate_versions(root)
 version_resource = None
@@ -60,11 +61,18 @@ analysis = Analysis(
     # The seed ISO also needs the in-guest provisioning payload beside the
     # frozen bundle so first boot can install the Android container.
     datas=collect_data_files("androidbox") + collect_data_files("certifi")
+    # The guest tree is staged rather than shipped from the checkout: the
+    # provider's NDK cache and object files live under guest/camera-hal and
+    # belong to the machine that built it, not to the guest.
+    + [stage_guest_tree(root, root / "build" / "staged-payload")]
     + [(str(root / entry), entry) for entry in
-       ("Makefile", "androidbox.py", "guest", "data", "tools", "dbus", "systemd")]
+       ("Makefile", "androidbox.py", "data", "tools", "dbus", "systemd")]
     + [(str(root / "LICENSE"), "licenses/androidbox")] + runtime_data
    + images_data,
-    hiddenimports=[],
+    # The desktop draws an APK's adaptive icon through Qt's SVG renderer, so
+    # the frozen bundle needs that Qt library even though the import lives one
+    # module away from the entry point.
+    hiddenimports=["PySide6.QtSvg"],
     hookspath=[],
     runtime_hooks=[],
     excludes=["tools", "tkinter"],

@@ -7,6 +7,10 @@ from pathlib import Path
 from androidbox import seed
 
 
+# Mirrors androidbox.bundled.CAMERA_HAL without importing the frozen lookup.
+seed_camera_hal_name = "android.hardware.camera.provider@2.4-external-service"
+
+
 class SeedTests(unittest.TestCase):
     def test_seed_path_sits_next_to_the_guest_disk(self):
         self.assertEqual(
@@ -94,6 +98,25 @@ class SeedTests(unittest.TestCase):
         self.assertIn("androidbox/guest/vendor/libgbinder/Makefile", names)
         self.assertIn("androidbox/guest/vendor/python-gbinder/setup.py", names)
         self.assertTrue(any(name.startswith("androidbox/tools/") for name in names))
+
+    def test_payload_archive_leaves_the_hal_build_cache_behind(self):
+        """The provider's NDK cache is the builder's, not the guest's.
+
+        A machine that built the provider has guest/camera-hal/.deps next to it -
+        gigabytes of downloaded toolchain - and the object files under build/.
+        The seed ISO carries the payload into the guest on first boot, so shipping
+        them means unpacking two gigabytes that nothing in the guest reads. The
+        provider binary itself has to survive: provision.sh installs it.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            archive = seed.write_payload_archive(Path(directory) / seed.PAYLOAD_ARCHIVE)
+            with archive.open("rb") as stream, tarfile.open(fileobj=stream, mode="r:gz") as tar:
+                names = tar.getnames()
+        self.assertFalse([name for name in names if ".deps" in name],
+                         "the NDK cache belongs to the build, not to the guest")
+        self.assertFalse([name for name in names if ".camera-hal/build/obj" in name])
+        hal = [name for name in names if name.endswith(seed_camera_hal_name)]
+        self.assertEqual(len(hal), 1, f"the provider binary must travel: {hal}")
 
     def test_write_payload_archive_is_deterministic(self):
         with tempfile.TemporaryDirectory() as directory:
