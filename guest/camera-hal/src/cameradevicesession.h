@@ -191,6 +191,9 @@ private:
     // Counts the frames handed to the framework so the per-frame log can be
     // thinned out; see deliverFrame.
     int64_t deliveredFrames_ = 0;
+    // The worker gives the first request a longer startup wait, then uses the
+    // steady-state timeout so a missing bridge cannot stall every retry.
+    bool startupFrameWaitDone_ = false;
     // Stream ids whose real buffer layout has already been logged once.
     std::vector<int32_t> describedStreams_;
 

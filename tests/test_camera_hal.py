@@ -799,6 +799,21 @@ class CameraHalDeployTests(unittest.TestCase):
             self.assertNotIn("reportRequestError", locked,
                              f"{name} answers requests while holding the session lock")
 
+    def test_the_first_request_allows_time_for_the_bridge_to_start(self):
+        """Async open must not turn a slow bridge startup into an instant request error."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        self.assertIn("kInitialFrameTimeoutMs = 5000", session)
+        self.assertIn("kSteadyStateFrameTimeoutMs = 1000", session)
+        worker = session.split("void CameraDeviceSession::workerLoop()", 1)[1]
+        worker = worker.split("\nvoid CameraDeviceSession::deliverFrame", 1)[0]
+        self.assertIn("startupFrameWaitDone_ ? kSteadyStateFrameTimeoutMs", worker)
+        self.assertIn(": kInitialFrameTimeoutMs", worker)
+        self.assertIn("startupFrameWaitDone_ = true", worker)
+        configure = session.split("CameraDeviceSession::configureStreams(", 1)[1]
+        configure = configure.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("startupFrameWaitDone_ = false", configure,
+                      "a new stream configuration gets its own startup wait")
+
     def test_a_starved_frame_source_fails_the_whole_backlog(self):
         """The queue has to drain at the rate the pipeline fails, not at one per second.
 
@@ -809,7 +824,8 @@ class CameraHalDeployTests(unittest.TestCase):
         camera app is talking to a device that stopped answering.
         """
         session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
-        timeout = session.split("if (!frameSource_.waitForFrame(frame, 1000, cancellationGeneration)) {")[1]
+        timeout = session.split(
+            "if (!frameSource_.waitForFrame(frame, frameTimeoutMs, cancellationGeneration)) {")[1]
         branch = timeout.split("continue;")[0]
         self.assertIn("for (auto& queued : pending_)", branch,
                       "the whole backlog has to be marked, not just the request in hand")
@@ -980,7 +996,7 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertLess(worker.index("frameSource_.cancellationGeneration()"),
                         worker.index("failed = request->failed"),
                         "the generation must be captured before the failed-state check")
-        self.assertIn("waitForFrame(frame, 1000, cancellationGeneration)", worker,
+        self.assertIn("waitForFrame(frame, frameTimeoutMs, cancellationGeneration)", worker,
                       "a cancellation before the wait must still be observed")
 
     def test_disabled_3a_controls_report_inactive_states(self):

@@ -1689,3 +1689,26 @@ Verification for this round:
 
 No guest was booted. Enumeration in `dumpsys media.camera` and frames in a real
 camera application remain the outstanding end-to-end acceptance evidence.
+
+## Bridge Startup Grace Period (2026-12-16)
+
+Asynchronous frame-source startup removed the 30-second `open()` stall, but it
+also exposed a second startup race: the first preview request could arrive before
+the bridge had published its first frame and fail after the steady-state
+one-second timeout. The session now gives its first request a five-second grace
+period. Later requests use the one-second timeout, so a permanently missing
+bridge still fails promptly instead of stalling every retry. A successful
+`configureStreams()` resets the grace period for the new stream configuration.
+
+Verification for this round:
+
+- Full unittest suite: 559 tests, OK (one skipped).
+- Camera host/contract tests: 81 tests, OK.
+- NDK r26c HAL build: exit 0, no reported warnings.
+- Ruff: no findings.
+- GitHub desktop workflow `49726056515`: `validate` and both image builds passed;
+  the macOS arm64 build was again cancelled before acquiring a runner.
+
+No guest was booted. The clean local DMG remains the macOS test artifact until
+GitHub hands the arm64 job a runner. End-to-end acceptance still requires
+`dumpsys media.camera` enumeration and frames in a real camera application.

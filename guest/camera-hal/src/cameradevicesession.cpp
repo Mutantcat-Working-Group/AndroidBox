@@ -165,6 +165,12 @@ constexpr size_t kMaxPendingRequests = 64;
 // carries a timestamp larger than the one before it.
 constexpr int64_t kFrameTickNs = 1000000;  // 1 ms.
 
+// The bridge may still be starting when the first preview request arrives. Give
+// that request time to produce a frame; once startup has been given its chance,
+// a starved source must fail quickly so the framework does not spin.
+constexpr int kInitialFrameTimeoutMs = 5000;
+constexpr int kSteadyStateFrameTimeoutMs = 1000;
+
 // The only semantics value the platform library accepts (it rejects 0 and 1
 // with EINVAL). It maps onto GraphicBuffer's TAKE_UNREGISTERED_OWNERSHIP, which
 // means the buffer takes the handle over: freeing it here as well is a double
@@ -514,6 +520,7 @@ bool CameraDeviceSession::isClosed() {
         // A new configuration means new buffers; each stream's real layout is
         // worth logging once again.
         describedStreams_.clear();
+        startupFrameWaitDone_ = false;
         configured_ = true;
     }
     return ::ndk::ScopedAStatus::ok();
@@ -1210,7 +1217,10 @@ void CameraDeviceSession::workerLoop() {
         }
 
         FrameSource::Frame frame;
-        if (!frameSource_.waitForFrame(frame, 1000, cancellationGeneration)) {
+        const int frameTimeoutMs = startupFrameWaitDone_ ? kSteadyStateFrameTimeoutMs
+                                                        : kInitialFrameTimeoutMs;
+        startupFrameWaitDone_ = true;
+        if (!frameSource_.waitForFrame(frame, frameTimeoutMs, cancellationGeneration)) {
             // Nothing arrived from the host. Fail this request and mark the
             // backlog so the worker drains it without one timeout per frame.
             {
