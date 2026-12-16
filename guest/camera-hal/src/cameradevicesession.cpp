@@ -51,6 +51,16 @@ constexpr uint32_t kHalPixelFormatYv12 = 0x32315659u;
 // The format to describe a buffer with before it is adopted. Only used as a
 // hint: AHardwareBuffer_describe() reports what the framework actually
 // allocated, and that is what the fill path dispatches on.
+// The orientation an application asked for, snapped to a quarter turn. The tag
+// holds degrees clockwise; anything that is not a quarter turn is treated as no
+// rotation, which is what the documentation asks of a provider that is handed a
+// value it cannot honour.
+int32_t jpegOrientationFor(const MetadataView& settings) {
+    const int32_t degrees = settings.int32Value(ANDROID_JPEG_ORIENTATION, 0);
+    const int32_t snapped = ((degrees % 360) + 360) % 360;
+    return snapped % 90 == 0 ? snapped : 0;
+}
+
 uint32_t streamAHardwareBufferFormat(bool isBlob, int32_t format) {
     if (isBlob) {
         return AHARDWAREBUFFER_FORMAT_BLOB;
@@ -588,6 +598,7 @@ bool CameraDeviceSession::lockBuffer(AHardwareBuffer* buffer, int fence, void** 
 }
 
 bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuffer& handle,
+                                           const MetadataView& settings,
                                            const FrameSource::Frame& frame,
                                            size_t* bytesWritten) {
     *bytesWritten = 0;
@@ -663,8 +674,13 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
     }
 
     if (stream.isBlob || format == AHARDWAREBUFFER_FORMAT_BLOB) {
-        std::vector<uint8_t> jpeg =
-                encodeJpegYu12(frame.planes.data(), frame.width, frame.height, frame.width, 90);
+        // The application says how the sensor was held, and a HAL that ignores it
+        // writes photographs on their side: a phone in portrait produces frames
+        // whose memory is landscape, and every gallery then shows the picture
+        // turned ninety degrees.
+        std::vector<uint8_t> jpeg = encodeJpegYu12(frame.planes.data(), frame.width, frame.height,
+                                                   frame.width, 90,
+                                                   jpegOrientationFor(settings));
         // The framework sizes BLOB buffers from ANDROID_JPEG_MAX_SIZE, so there
         // is always room; the check is only a guard against a broken image.
         const size_t capacity = stream.bufferSize > 0
@@ -893,6 +909,11 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
     ::aidl::android::hardware::camera::device::CaptureResult result;
     result.frameNumber = request.frameNumber;
     result.partialResult = 1;
+    // The request settings are read once and used twice: the JPEG branch turns
+    // the picture by the orientation the application asked for, and the result
+    // echoes the same value back.
+    const MetadataView requestSettings(request.settings);
+    const int32_t orientation = jpegOrientationFor(requestSettings);
     int32_t jpegStreamId = -1;
     size_t jpegBytes = 0;
     for (auto& attached : request.buffers) {
@@ -910,7 +931,7 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
         buffer.streamId = streamId;
         buffer.bufferId = kBufferIdNoBuffer;
         size_t bytes = 0;
-        const bool filled = fillStreamBuffer(*stream, handle, frame, &bytes);
+        const bool filled = fillStreamBuffer(*stream, handle, requestSettings, frame, &bytes);
         buffer.status = filled ? BufferStatus::OK : BufferStatus::ERROR;
         if (filled && stream->isBlob) {
             jpegStreamId = streamId;
@@ -922,7 +943,6 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
     // No reprocessing: the input buffer is unused.
     result.inputBuffer.streamId = -1;
 
-    MetadataView requestSettings(request.settings);
     MetadataBuilder metadata;
     // The framework expects the result to echo the settings it sent.
     static const int32_t echoKeys[] = {
@@ -951,8 +971,7 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
     metadata.addByte(ANDROID_CONTROL_AWB_STATE, &awbState, 1);
     const uint8_t pipelineDepth = 4;
     metadata.addByte(ANDROID_REQUEST_PIPELINE_DEPTH, &pipelineDepth, 1);
-    const int32_t jpegOrientation = 0;
-    metadata.addInt32(ANDROID_JPEG_ORIENTATION, &jpegOrientation, 1);
+    metadata.addInt32(ANDROID_JPEG_ORIENTATION, &orientation, 1);
     if (jpegStreamId >= 0) {
         const int32_t size = static_cast<int32_t>(jpegBytes);
         metadata.addInt32(ANDROID_JPEG_SIZE, &size, 1);

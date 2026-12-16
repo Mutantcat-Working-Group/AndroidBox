@@ -429,6 +429,30 @@ class CameraHalDeployTests(unittest.TestCase):
                       "the previous configuration's queue has to be taken, not left behind")
         self.assertIn("reportRequestError(request, -1)", configure)
 
+    def test_a_photograph_is_stored_the_way_up_it_was_taken(self):
+        """ANDROID_JPEG_ORIENTATION is the HAL's work, not the application's.
+
+        An application says how the sensor was held and expects the provider to
+        turn the picture; a provider that echoes the value without turning
+        anything saves every portrait photograph on its side, which a user sees
+        long after any log would have helped.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        deliver = session.split("void CameraDeviceSession::deliverFrame(", 1)[1]
+        self.assertIn("jpegOrientationFor(requestSettings)", deliver,
+                      "the orientation has to come from the request")
+        fill = session.split("bool CameraDeviceSession::fillStreamBuffer(", 1)[1]
+        fill = fill.split("\nbool CameraDeviceSession::", 1)[0]
+        self.assertIn("encodeJpegYu12(frame.planes.data(), frame.width, frame.height", fill)
+        self.assertIn("jpegOrientationFor(settings)", fill,
+                      "the encoder has to be told which way to turn the picture")
+        self.assertIn("metadata.addInt32(ANDROID_JPEG_ORIENTATION, &orientation",
+                      deliver, "the result has to echo the orientation the app asked for")
+        # The value is snapped to a quarter turn before anything uses it.
+        orientation = session.split("int32_t jpegOrientationFor(", 1)[1]
+        orientation = orientation.split("\n}\n", 1)[0]
+        self.assertIn("% 90 == 0", orientation)
+
     def test_a_stream_that_ends_on_its_own_is_reconnected(self):
         """The bridge restarting its encoder closes the node under the reader.
 

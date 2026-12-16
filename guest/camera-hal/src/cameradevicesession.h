@@ -137,6 +137,7 @@ private:
     void workerLoop();
     void deliverFrame(const FrameSource::Frame& frame, PendingRequest& request);
     bool fillStreamBuffer(const Stream& stream, const CachedBuffer& handle,
+                          const MetadataView& settings,
                           const FrameSource::Frame& frame, size_t* bytesWritten);
     // A lock call takes ownership of the fence it is given and closes it, so it
     // is handed a duplicate; ours stays valid for the rest of the request and

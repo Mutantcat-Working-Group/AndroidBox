@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace androidbox {
 namespace camera {
@@ -42,6 +43,18 @@ struct Yuv420Planes {
 // its own dimensions or a plane is missing.
 bool convertYu12ToYuv420(const uint8_t* yu12, uint32_t width, uint32_t height, uint32_t stride,
                          uint32_t outWidth, uint32_t outHeight, const Yuv420Planes& planes);
+
+// Rotates a packed YU12 frame clockwise by 0, 90, 180 or 270 degrees.
+//
+// A camera application sets ANDROID_JPEG_ORIENTATION to say how the sensor was
+// held, and the HAL is the one that has to turn the picture: a phone held upright
+// produces frames whose memory is landscape, and a photograph written out as it
+// arrived is displayed on its side. The rotated frame is packed, so its stride is
+// its width. Any other angle is treated as no rotation, which is also what the
+// documentation asks of a provider that receives an unsupported value.
+void rotateYu12(const uint8_t* yu12, uint32_t width, uint32_t height, uint32_t stride,
+                int32_t degrees, std::vector<uint8_t>* rotated, uint32_t* rotatedWidth,
+                uint32_t* rotatedHeight);
 
 // Bytes one RGBA frame of the given size needs.
 inline size_t rgbaSize(uint32_t width, uint32_t height) {

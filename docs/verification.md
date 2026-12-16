@@ -1454,3 +1454,20 @@ says so in the log. A failed reconnect waits before trying again rather than
 spinning in a vendor process. The test asserts the order - disconnect before
 connect - and that the failure path waits, and was checked against a mutation
 that removes the reconnect and one that retries without waiting.
+
+## Photographs Were Stored On Their Side (2026-12-16)
+
+`ANDROID_JPEG_ORIENTATION` was read by nobody. The result always echoed zero, and
+the encoder always wrote the frame exactly as it arrived. The tag is the way an
+application says how the sensor was held; the provider, not the application, is
+what turns the picture. A phone held upright produces frames whose memory is
+landscape, so every portrait photograph came out rotated ninety degrees in a
+gallery - and no log line anywhere would have suggested it.
+
+The request's orientation is now read once, snapped to a quarter turn, applied by
+the encoder (`rotateYu12`, luma and both chroma planes, dimensions swapped for
+odd quarter turns) and echoed back in the result. The pixel test checks all four
+rotations against a frame that is asymmetric in size and content - a quarter turn
+that goes the wrong way looks correct on a square test frame - and the JPEG test
+checks that the stored dimensions follow the rotation. Both were checked against
+mutations: dropping the rotation and leaving it unsnapped are each caught.

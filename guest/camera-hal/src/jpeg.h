@@ -21,6 +21,13 @@ namespace camera {
 std::vector<uint8_t> encodeJpegYu12(const uint8_t* yu12, uint32_t width, uint32_t height,
                                     uint32_t stride, int quality);
 
+// The same, turning the picture clockwise by orientationDegrees first. A HAL
+// applies ANDROID_JPEG_ORIENTATION to the pixels it writes, so the encoder is
+// where the turn belongs: rotating before the transform keeps the JPEG in the
+// same single scan this encoder produces.
+std::vector<uint8_t> encodeJpegYu12(const uint8_t* yu12, uint32_t width, uint32_t height,
+                                    uint32_t stride, int quality, int32_t orientationDegrees);
+
 }  // namespace camera
 }  // namespace androidbox
 

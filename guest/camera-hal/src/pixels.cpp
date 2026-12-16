@@ -1,6 +1,8 @@
 // Turn the loopback camera's frames into the pixels an output stream wants.
 #include "pixels.h"
 
+#include <cstring>
+
 #include <algorithm>
 
 namespace androidbox {
@@ -124,6 +126,69 @@ bool convertYu12ToYuv420(const uint8_t* yu12, uint32_t width, uint32_t height, u
         }
     }
     return true;
+}
+
+
+void rotateYu12(const uint8_t* yu12, uint32_t width, uint32_t height, uint32_t stride,
+                int32_t degrees, std::vector<uint8_t>* rotated, uint32_t* rotatedWidth,
+                uint32_t* rotatedHeight) {
+    const int32_t snapped = ((degrees % 360) + 360) % 360;
+    const bool turn = (snapped == 90 || snapped == 180 || snapped == 270) && width > 1 &&
+                      height > 1;
+    const uint32_t outWidth = turn && snapped != 180 ? height : width;
+    const uint32_t outHeight = turn && snapped != 180 ? width : height;
+    if (rotatedWidth != nullptr) {
+        *rotatedWidth = outWidth;
+    }
+    if (rotatedHeight != nullptr) {
+        *rotatedHeight = outHeight;
+    }
+    if (rotated == nullptr) {
+        return;
+    }
+    const size_t outPlane = static_cast<size_t>(outWidth) * outHeight;
+    rotated->assign(outPlane + outPlane / 2, 0);
+
+    // Luma is rotated plane by plane: chroma planes are the same picture at half
+    // the size, so the identical mapping applies to them with halved dimensions.
+    auto rotatePlane = [&](const uint8_t* source, uint32_t sourceStride, uint32_t planeWidth,
+                           uint32_t planeHeight, uint8_t* target) {
+        if (!turn) {
+            for (uint32_t y = 0; y < planeHeight; ++y) {
+                memcpy(target + static_cast<size_t>(y) * planeWidth,
+                       source + static_cast<size_t>(y) * sourceStride, planeWidth);
+            }
+            return;
+        }
+        const uint32_t targetWidth = snapped == 180 ? planeWidth : planeHeight;
+        for (uint32_t y = 0; y < planeHeight; ++y) {
+            for (uint32_t x = 0; x < planeWidth; ++x) {
+                const uint8_t value = source[static_cast<size_t>(y) * sourceStride + x];
+                uint32_t targetX = 0;
+                uint32_t targetY = 0;
+                if (snapped == 90) {
+                    // A quarter turn clockwise: the top row becomes the right
+                    // column, read bottom to top.
+                    targetX = planeHeight - 1 - y;
+                    targetY = x;
+                } else if (snapped == 180) {
+                    targetX = planeWidth - 1 - x;
+                    targetY = planeHeight - 1 - y;
+                } else {
+                    targetX = y;
+                    targetY = planeWidth - 1 - x;
+                }
+                target[static_cast<size_t>(targetY) * targetWidth + targetX] = value;
+            }
+        }
+    };
+
+    const size_t sourcePlane = static_cast<size_t>(stride) * height;
+    rotatePlane(yu12, stride, width, height, rotated->data());
+    rotatePlane(yu12 + sourcePlane, stride / 2, width / 2, height / 2,
+                rotated->data() + outPlane);
+    rotatePlane(yu12 + sourcePlane + sourcePlane / 4, stride / 2, width / 2, height / 2,
+                rotated->data() + outPlane + outPlane / 4);
 }
 
 }  // namespace camera

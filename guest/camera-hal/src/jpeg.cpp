@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstring>
 
+#include "pixels.h"
+
 namespace androidbox {
 namespace camera {
 
@@ -325,8 +327,25 @@ void putHuffmanTable(std::vector<uint8_t>& out, uint8_t tableClass, uint8_t tabl
 
 std::vector<uint8_t> encodeJpegYu12(const uint8_t* yu12, uint32_t width, uint32_t height,
                                     uint32_t stride, int quality) {
+    return encodeJpegYu12(yu12, width, height, stride, quality, 0);
+}
+
+std::vector<uint8_t> encodeJpegYu12(const uint8_t* yu12, uint32_t width, uint32_t height,
+                                    uint32_t stride, int quality, int32_t orientationDegrees) {
     if (width == 0 || height == 0) {
         return {};
+    }
+    std::vector<uint8_t> turned;
+    uint32_t turnedWidth = width;
+    uint32_t turnedHeight = height;
+    rotateYu12(yu12, width, height, stride, orientationDegrees, &turned, &turnedWidth,
+               &turnedHeight);
+    if (!turned.empty()) {
+        yu12 = turned.data();
+        width = turnedWidth;
+        height = turnedHeight;
+        // The rotated frame is packed.
+        stride = turnedWidth;
     }
     if (!gCosineReady) {
         buildCosineTable();

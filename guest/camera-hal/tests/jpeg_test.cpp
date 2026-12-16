@@ -25,6 +25,42 @@ void expectTrue(bool value, const char* what) {
     }
 }
 
+// Reads a 16 bit big endian field, the only width a JPEG header uses.
+uint32_t read16(const std::vector<uint8_t>& bytes, size_t offset) {
+    if (offset + 1 >= bytes.size()) {
+        return 0;
+    }
+    return (static_cast<uint32_t>(bytes[offset]) << 8) | bytes[offset + 1];
+}
+
+// The width and height a decoder will believe, taken from the frame header.
+uint32_t sofField(const std::vector<uint8_t>& bytes, size_t fieldOffset) {
+    size_t offset = 2;
+    while (offset + 3 < bytes.size()) {
+        if (bytes[offset] != 0xff) {
+            return 0;
+        }
+        if (bytes[offset + 1] == 0xc0) {
+            return read16(bytes, offset + fieldOffset);
+        }
+        if (bytes[offset + 1] == 0xda) {
+            return 0;
+        }
+        offset += 2 + read16(bytes, offset + 2);
+    }
+    return 0;
+}
+
+uint32_t sofWidth(const std::vector<uint8_t>& bytes) { return sofField(bytes, 7); }
+uint32_t sofHeight(const std::vector<uint8_t>& bytes) { return sofField(bytes, 5); }
+
+void expectEq(int actual, int expected, const char* what) {
+    if (actual != expected) {
+        std::printf("FAIL %s: got %d, expected %d\n", what, actual, expected);
+        ++failures;
+    }
+}
+
 // A YU12 frame: a luma ramp left to right, and chroma split into four quadrants
 // so a decoder that ignored the chroma planes would still show the difference.
 std::vector<uint8_t> makeFrame(uint32_t width, uint32_t height, uint32_t stride) {
@@ -128,11 +164,34 @@ void testRefusals() {
 
 }  // namespace
 
+// A photograph of a held phone has to come out upright. The HAL applies the
+// orientation the application asked for to the pixels it writes; a provider that
+// echoes the value without turning the picture produces a JPEG that every gallery
+// then displays on its side.
+void testOrientationTurnsTheStoredPicture() {
+    const uint32_t width = 32;
+    const uint32_t height = 16;
+    const size_t plane = static_cast<size_t>(width) * height;
+    std::vector<uint8_t> frame(plane + plane / 2, 120);
+    const std::vector<uint8_t> upright = androidbox::camera::encodeJpegYu12(frame.data(), width, height, width, 90, 0);
+    const std::vector<uint8_t> turned = androidbox::camera::encodeJpegYu12(frame.data(), width, height, width, 90, 90);
+    expectTrue(!upright.empty() && !turned.empty(), "both orientations encode a frame");
+    expectEq(static_cast<int>(sofWidth(upright)), 32, "no rotation keeps the width");
+    expectEq(static_cast<int>(sofHeight(upright)), 16, "no rotation keeps the height");
+    expectEq(static_cast<int>(sofWidth(turned)), 16, "a quarter turn stores the short side as width");
+    expectEq(static_cast<int>(sofHeight(turned)), 32, "a quarter turn stores the long side as height");
+    // An angle that is not a quarter turn is not a rotation.
+    const std::vector<uint8_t> strange =
+            androidbox::camera::encodeJpegYu12(frame.data(), width, height, width, 90, 37);
+    expectEq(static_cast<int>(sofWidth(strange)), 32, "an impossible angle is ignored");
+}
+
 int main(int argc, char** argv) {
     const char* outputPath = argc > 1 ? argv[1] : "jpeg-test.jpg";
     testStructure(640, 480, outputPath);
     testStructure(1080, 720, (std::string(outputPath) + ".wide").c_str());
     testRefusals();
+    testOrientationTurnsTheStoredPicture();
     if (failures == 0) {
         std::printf("jpeg: all checks passed (%s)\n", outputPath);
         return 0;

@@ -19,6 +19,8 @@
 
 namespace {
 
+using androidbox::camera::rotateYu12;
+
 int failures = 0;
 
 void expectEq(int actual, int expected, const char* what) {
@@ -320,12 +322,71 @@ int writeConvertedFrame(const char* basePath) {
     return 0;
 }
 
+// Rotation is easy to get subtly wrong - a quarter turn that goes the wrong way
+// looks right on a square test frame - so the frame here is deliberately
+// asymmetric in both size and content.
+void testRotationTurnsThePictureClockwise() {
+    const uint32_t width = 4;
+    const uint32_t height = 2;
+    std::vector<uint8_t> frame(width * height + (width * height) / 2, 0);
+    // Luma: 1 2 3 4
+    //       5 6 7 8
+    for (uint32_t index = 0; index < width * height; ++index) {
+        frame[index] = static_cast<uint8_t>(index + 1);
+    }
+    // Chroma planes are constant so they cannot mask a luma mistake. Each is a
+    // quarter of the luma plane, half in each direction.
+    const size_t chroma = static_cast<size_t>(width / 2) * (height / 2);
+    std::fill(frame.begin() + width * height, frame.begin() + width * height + chroma, 100);
+    std::fill(frame.begin() + width * height + chroma, frame.end(), 200);
+
+    uint32_t outWidth = 0;
+    uint32_t outHeight = 0;
+    std::vector<uint8_t> rotated;
+
+    rotateYu12(frame.data(), width, height, width, 0, &rotated, &outWidth, &outHeight);
+    expectTrue(outWidth == 4 && outHeight == 2, "no rotation keeps the frame landscape");
+    expectTrue(rotated[0] == 1 && rotated[3] == 4 && rotated[4] == 5 && rotated[7] == 8,
+          "no rotation leaves the pixels alone");
+
+    rotateYu12(frame.data(), width, height, width, 90, &rotated, &outWidth, &outHeight);
+    expectTrue(outWidth == 2 && outHeight == 4, "a quarter turn swaps the dimensions");
+    // Clockwise: the first row of the source becomes the last column.
+    expectTrue(rotated[0] == 5, "the top left of a quarter turn is the bottom left of the source");
+    expectTrue(rotated[1] == 1, "the top right of a quarter turn is the top left of the source");
+    expectTrue(rotated[6] == 8, "the bottom left of a quarter turn is the bottom right of the source");
+    expectTrue(rotated[7] == 4, "the bottom right of a quarter turn is the top right of the source");
+
+    rotateYu12(frame.data(), width, height, width, 180, &rotated, &outWidth, &outHeight);
+    expectTrue(outWidth == 4 && outHeight == 2, "half a turn keeps the dimensions");
+    expectTrue(rotated[0] == 8 && rotated[3] == 5 && rotated[4] == 4 && rotated[7] == 1,
+          "half a turn reverses the pixels");
+
+    rotateYu12(frame.data(), width, height, width, 270, &rotated, &outWidth, &outHeight);
+    expectTrue(outWidth == 2 && outHeight == 4, "three quarters turn swaps the dimensions");
+    expectTrue(rotated[0] == 4, "the top left of three quarters is the top right of the source");
+    expectTrue(rotated[1] == 8, "the top right of three quarters is the bottom right of the source");
+
+    // Chroma has to move with the picture, or the colour lands on the wrong part
+    // of the frame.
+    rotateYu12(frame.data(), width, height, width, 90, &rotated, &outWidth, &outHeight);
+    expectTrue(rotated[outWidth * outHeight] == 100,
+          "the first chroma plane travels with the luma plane");
+    expectTrue(rotated[outWidth * outHeight + (outWidth * outHeight) / 4] == 200,
+          "the second chroma plane travels with the luma plane");
+
+    // A value that is not a quarter turn is not a rotation.
+    rotateYu12(frame.data(), width, height, width, 45, &rotated, &outWidth, &outHeight);
+    expectTrue(outWidth == 4 && outHeight == 2, "an angle that is not a quarter turn is ignored");
+}
+
 int main(int argc, char** argv) {
     testPlanarCopyIsExact();
     testInterleavedChromaHonoursPixelStride();
     testDownscaleAveragesLuma();
     testRgbaConversionUsesTheSameSamples();
     testRgbaConversionFollowsTheColourMatrix();
+    testRotationTurnsThePictureClockwise();
     testMissingPlanesAreRefused();
     if (argc > 1 && writeConvertedFrame(argv[1]) != 0) {
         return 1;

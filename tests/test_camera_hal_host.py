@@ -36,14 +36,20 @@ def compiler():
 
 @unittest.skipUnless(compiler(), "no C++ compiler on this machine")
 class HostCompiledTests(unittest.TestCase):
+    # A unit that leans on another one says so here rather than having the test
+    # guess: the JPEG encoder turns the picture itself, so it needs the pixel
+    # helpers that do the turning.
+    EXTRA_SOURCES = {"jpeg": ("pixels.cpp",)}
+
     def run_host_check(self, name, extra_args=()):
         tool = compiler()
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / f"{name}_test"
+            sources = [str(HAL / "src" / f"{name}.cpp")]
+            sources += [str(HAL / "src" / extra) for extra in self.EXTRA_SOURCES.get(name, ())]
             build = subprocess.run(
                 [tool, "-std=c++17", "-Wall", "-Wextra", f"-I{HAL / 'src'}",
-                 str(HAL / "tests" / f"{name}_test.cpp"), str(HAL / "src" / f"{name}.cpp"),
-                 "-o", str(binary)],
+                 str(HAL / "tests" / f"{name}_test.cpp"), *sources, "-o", str(binary)],
                 capture_output=True, text=True, errors="replace")
             # These units are built with the same flags under the NDK, so a
             # warning here is a defect rather than noise.
