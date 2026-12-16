@@ -149,6 +149,23 @@ def verify_images():
 CAMERA_HAL = "android.hardware.camera.provider@2.4-external-service"
 # ELF byte 4 is EI_CLASS, where 2 means 64-bit and 1 means 32-bit.
 _ELF_CLASS_64 = 2
+# e_machine at bytes 18-19: EM_AARCH64. A 64-bit x86_64 provider is just as
+# unrunnable on Apple Silicon as a 32-bit one, so class alone is not enough.
+_ELF_MACHINE_AARCH64 = 183
+
+
+def verify_camera_hal_header(header, path):
+    """Validate the ELF identity of the bundled AArch64 camera provider."""
+    if len(header) < 20 or header[:4] != b"\x7fELF":
+        raise ValueError(f"Bundled camera provider is not an ELF binary: {path}")
+    if header[4] != _ELF_CLASS_64:
+        raise ValueError(f"Bundled camera provider is not 64-bit: {path}")
+    if header[5] != 1:
+        raise ValueError(f"Bundled camera provider is not a little-endian AArch64 ELF: {path}")
+    machine = int.from_bytes(header[18:20], "little")
+    if machine != _ELF_MACHINE_AARCH64:
+        raise ValueError(
+            f"Bundled camera provider is not AArch64 (e_machine={machine}): {path}")
 
 
 def camera_hal():
@@ -173,11 +190,8 @@ def verify_camera_hal():
         raise ValueError("Missing bundled external camera provider "
                          f"(guest/camera-hal/build/{CAMERA_HAL})")
     with path.open("rb") as stream:
-        header = stream.read(5)
-    if len(header) < 5 or header[:4] != b"\x7fELF":
-        raise ValueError(f"Bundled camera provider is not an ELF binary: {path}")
-    if header[4] != _ELF_CLASS_64:
-        raise ValueError(f"Bundled camera provider is not 64-bit: {path}")
+        header = stream.read(20)
+    verify_camera_hal_header(header, path)
     return {"path": str(path), "bytes": path.stat().st_size}
 
 

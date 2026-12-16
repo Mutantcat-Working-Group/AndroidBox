@@ -1894,3 +1894,85 @@ Verification for this round:
 
 No guest was booted. This removes a client-side false diagnosis; real-app frame
 acceptance still requires the user's `camera.txt` and screenshot.
+
+## Same-Version Re-provisioning And Camera Overlay Mounting (2026-12-16)
+
+A provisioning audit found two reachable reasons a rebuilt camera payload could
+still be absent from an existing guest:
+
+- The seed's meta-data and version file carried the payload fingerprint, but
+  `user-data` put only the application version in `.provisioned-*` and the
+  systemd `ConditionPathExists`. Every camera fix in this same-version series
+  could therefore be skipped by a guest that had already provisioned. `write_seed`
+  now passes the complete `version-fingerprint` stamp to `user_data`, so the
+  marker, unit condition, cloud-init instance id, and version file all change
+  together.
+- A failed system-overlay mount persists `mount_overlays=False`. The vendor
+  camera-provider overlay was then skipped as well, even though provision had
+  installed the provider and reported success. `mount_rootfs` now mounts the
+  vendor overlay whenever the actual external-provider binary exists in it,
+  independent of the disabled system overlay. Guests without that file keep the
+  old behavior, and a failed required vendor overlay now reports a camera-specific
+  error instead of silently starting without a provider.
+
+The desktop camera probe also retries a zero-camera result for up to one minute
+while the external provider starts. Retries cross from the adb worker thread to
+the GUI thread through a signal before arming `QTimer.singleShot`, and repeated
+identical waiting notes are suppressed.
+
+Verification for this round:
+
+- Full unittest suite: 605 tests, OK (one skipped).
+- Camera/bridge/report/HAL/packaging/media/seed/overlay suites: 238 tests, OK.
+- The same-version seed regression asserts that both the first-boot marker and
+  systemd condition contain the payload stamp and change with the payload.
+- Overlay tests load the real `mount_rootfs` with a stubbed host DBus stack and
+  cover disabled global overlays, no-provider guests, and clear mount failure.
+- The media suite has 50 tests, including a real worker-thread probe proving the
+  retry timer is armed on the GUI thread.
+- Ruff, Python compilation, and `git diff --check`: clean.
+
+No guest was booted. These fixes make the next package re-provision existing
+same-version guests and make the installed provider overlay reach Android even
+when system overlays are disabled. Real-app frame acceptance still requires the
+user's `camera.txt` and screenshot.
+
+## Android 13 Stream And JPEG Metadata Contracts (2026-12-16)
+
+A framework-contract audit found two blocking HAL metadata defects:
+
+- `ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS` was emitted as `{3, 0, 1}` under the
+  old `[normal, high-speed, stalling]` interpretation. Android 13 defines
+  `[raw, processed non-stalling, processed stalling]`, so the provider advertised
+  zero normal preview outputs and CameraService rejected preview stream
+  combinations before configuration. It now emits `{0, 3, 1}`.
+- `ANDROID_JPEG_SIZE` was emitted as one int32 containing the encoded byte count.
+  Android 13 requires `int32[2]` containing the JPEG width and height; the invalid
+  count caused Camera3 to reject the whole CaptureResult. The HAL now tracks the
+  BLOB stream dimensions, emits both with count 2, and swaps them for 90-degree
+  and 270-degree JPEG orientation to match the encoder.
+
+The same hardening pass fixes five confirmed camera-path issues: the bridge now
+has `PartOf=androidbox-container.service` so container restarts restart frame
+flow; every critical provider install step fails explicitly and the provisioned
+marker is not committed after a partial install; stale modules-load configuration
+is removed with the modprobe configuration; the vivid boot formatter rewrites the
+provider rc to the node it actually formatted; and frozen/package verification
+now requires ELF `EM_AARCH64`, not merely a 64-bit ELF class.
+
+The HAL was rebuilt with the pinned NDK r26c (`26.2.11394342`). The binary remains
+793,080 bytes and its new SHA-256 is
+`938e70003eb61d14c7fd1e55338fa28306da12074469e3f339cddddf4a6de571`.
+
+Verification for this round:
+
+- Full unittest suite: 611 tests, OK (one skipped).
+- Complete focused camera/bridge/report/HAL/packaging/media/seed/overlay/runtime
+  suites: 264 tests, OK.
+- Camera HAL contract suite: 91 tests, OK.
+- Bundled runtime and packaging suites: 39 tests, OK.
+- The preview-limit and JPEG-cardinality regressions failed before their fixes.
+- Ruff, Python compilation, `bash -n`, and `git diff --check`: clean.
+
+No guest was booted. These are static/compile-time contract fixes; real-app frame
+acceptance still requires the user's `camera.txt` and screenshot.

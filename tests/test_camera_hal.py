@@ -89,6 +89,24 @@ class CameraHalDeployTests(unittest.TestCase):
         # The binary has to arrive executable, whatever mode the payload gave it.
         self.assertRegex(script, r"install -m 0755 \"\$camera_hal_source\"")
 
+    def test_camera_hal_install_failures_are_not_reported_as_success(self):
+        script = PROVISION.read_text(encoding="utf-8")
+        body = script.split("install_camera_hal() {", 1)[1].split("\n}", 1)[0]
+        self.assertEqual(body.count("|| return 1"), 5,
+                         "every install and the node rewrite must fail explicitly")
+        self.assertIn("install_camera_hal || exit 1", script,
+                      "a partial provider install must not commit the provisioned marker")
+        self.assertIn(
+            "[[ ! -x $camera_hal_binary || ! -f $camera_hal_manifest || ! -f $camera_hal_rc ]]",
+            body,
+            "success requires the binary, VINTF manifest, and init service together",
+        )
+
+    def test_bridge_service_follows_container_restarts(self):
+        service = (ROOT / "guest/camera-bridge.service").read_text(encoding="utf-8")
+        self.assertIn("PartOf=androidbox-container.service", service,
+                      "restarting the container must not leave the frame bridge stopped")
+
     def test_provision_points_the_hal_at_the_selected_loopback_node(self):
         script = PROVISION.read_text(encoding="utf-8")
         self.assertEqual(script.count('sed -i "s#/dev/video0#$camera_device#"'), 2,
@@ -109,6 +127,8 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertIn('rm -f "$camera_hal_overlay/bin/hw/', script)
         self.assertIn("rm -f /etc/modprobe.d/androidbox-video.conf", script,
                       "a previous loopback configuration must not survive a vivid fallback")
+        self.assertIn("rm -f /etc/modules-load.d/androidbox-video.conf", script,
+                      "a failed driver change must not reload the stale module on reboot")
         self.assertIn("camera_preview_note=", script)
         self.assertIn("$camera_preview_note", script,
                       "fallback diagnostics must not claim a webcam preview when the bridge is off")
@@ -137,6 +157,14 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertIn('grep -q "Video Capture"', script)
         self.assertIn('grep -q "vivid"', script)
         self.assertIn("pixelformat=YU12", script)
+        self.assertIn(
+            "/var/lib/androidbox/overlay/vendor/etc/init/"
+            "android.hardware.camera.provider@2.4-external-service.rc",
+            script,
+            "the boot-time formatter must update the provider when vivid renumbers",
+        )
+        self.assertIn('sed -i "s#--device=[^[:space:]]*#--device=$node#"', script)
+        self.assertIn('grep -q -- "--device=$node"', script)
         provision = PROVISION.read_text(encoding="utf-8")
         self.assertIn("guest/camera-vivid-format.sh", provision)
         self.assertIn("install -m 0755", provision)
@@ -257,6 +285,23 @@ class CameraHalDeployTests(unittest.TestCase):
                          "the set of result tags changed; check the type of each new one")
         wrong = {tag: call for tag, call in written.items() if call != expected.get(tag)}
         self.assertEqual(wrong, {}, "these tags are written with the wrong type")
+
+    def test_jpeg_size_reports_width_and_height_in_encoded_orientation(self):
+        """ANDROID_JPEG_SIZE is int32[2], not the encoded byte count."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        self.assertIn("jpegWidth = stream->width;", session)
+        self.assertIn("jpegHeight = stream->height;", session)
+        self.assertRegex(
+            session,
+            r"metadata\.addInt32\(ANDROID_JPEG_SIZE,\s*jpegSize,\s*2\)",
+            "a count-1 JPEG_SIZE makes Camera3 reject the whole CaptureResult",
+        )
+        self.assertRegex(
+            session,
+            r"if \(orientation == 90 \|\| orientation == 270\)\s*\{[^}]*"
+            r"std::swap\(jpegSize\[0\], jpegSize\[1\]\)",
+            "the encoder rotates quarter-turn JPEGs, so the reported dimensions must swap",
+        )
 
     def test_pixel_converters_build_without_warnings(self):
         """Warnings in this provider have marked real defects before.
@@ -493,10 +538,10 @@ class CameraHalDeployTests(unittest.TestCase):
             self.assertIn(format_constant, support)
 
     def test_advertised_output_stream_limits_match_the_converters(self):
-        """maxNumOutputStreams is [normal, high-speed, stalling]."""
+        """maxNumOutputStreams is [raw, processed non-stalling, processed stalling]."""
         characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
-        self.assertIn("const int32_t maxOutputStreams[3] = {3, 0, 1};", characteristics,
-                      "three normal-mode outputs, no high-speed mode, one BLOB")
+        self.assertIn("const int32_t maxOutputStreams[3] = {0, 3, 1};", characteristics,
+                      "no raw outputs, three processed preview outputs, one stalling BLOB")
 
     def test_stream_combination_limits_match_what_configure_accepts(self):
         """The query must not promise two JPEG streams or four processed outputs."""

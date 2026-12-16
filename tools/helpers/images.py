@@ -177,12 +177,29 @@ def mount_rootfs(args, images_dir, session):
 
     helpers.mount.mount(args, images_dir + "/vendor.img",
                            tools.config.defaults["rootfs"] + "/vendor")
-    if cfg["androidbox"]["mount_overlays"] == "True":
-        helpers.mount.mount_overlay(args, [tools.config.defaults["overlay"] + "/vendor",
-                                           tools.config.defaults["rootfs"] + "/vendor"],
-                                    tools.config.defaults["rootfs"] + "/vendor",
-                                    upper_dir=tools.config.defaults["overlay_rw"] + "/vendor",
-                                    work_dir=tools.config.defaults["overlay_work"] + "/vendor")
+    # A failed system-overlay mount disables the global overlay flag, but the
+    # camera provider is installed in the vendor overlay and has no other way
+    # to reach Android. Mount that overlay whenever it exists, even when the
+    # system overlay stays disabled; otherwise a re-provision can report the
+    # provider installed while Android never sees it.
+    camera_provider_overlay = os.path.join(
+        tools.config.defaults["overlay"], "vendor", "bin", "hw",
+        "android.hardware.camera.provider@2.4-external-service")
+    camera_overlay_required = os.path.isfile(camera_provider_overlay)
+    if cfg["androidbox"]["mount_overlays"] == "True" or camera_overlay_required:
+        try:
+            helpers.mount.mount_overlay(
+                args, [tools.config.defaults["overlay"] + "/vendor",
+                       tools.config.defaults["rootfs"] + "/vendor"],
+                tools.config.defaults["rootfs"] + "/vendor",
+                upper_dir=tools.config.defaults["overlay_rw"] + "/vendor",
+                work_dir=tools.config.defaults["overlay_work"] + "/vendor")
+        except RuntimeError as error:
+            if camera_overlay_required:
+                raise RuntimeError(
+                    "Mounting the AndroidBox camera provider vendor overlay failed: "
+                    + str(error)) from error
+            raise
 
     for egl_path in ["/vendor/lib/egl", "/vendor/lib64/egl"]:
         if os.path.isdir(egl_path):

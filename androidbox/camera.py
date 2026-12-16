@@ -58,6 +58,11 @@ MAX_CAMERA_RECONNECTS = 5
 CAMERA_RECONNECT_DELAY_MS = 1500
 CAMERA_STABLE_CONNECTION_SECONDS = 10.0
 CAMERA_WAIT_REPORT_SECONDS = 20.0
+# The bridge can answer before Android's camera provider has finished starting.
+# Keep asking for a bounded minute instead of turning that first zero into a
+# permanent diagnosis, but do not repeat the same waiting note on every retry.
+CAMERA_PROBE_RETRY_MS = 5000
+CAMERA_PROBE_MAX_ATTEMPTS = 12
 # The bridge serves the same picture over HTTP on the Waydroid bridge address,
 # which the guest browser can open even before Android exposes the provider to
 # camera apps.
@@ -248,6 +253,7 @@ if CAMERA_STACK:
 
         status = Signal(str)
         frame_ready = Signal(bytes)
+        probe_retry = Signal()
 
         def __init__(self, port, parent=None):
             super().__init__(parent)
@@ -266,12 +272,20 @@ if CAMERA_STACK:
             self.adb = None
             self.target = None
             self._probed_guest = False
+            self._guest_probe_attempts = 0
+            self._guest_probe_retry_pending = False
+            self._last_guest_camera_note = None
             self.socket = QTcpSocket(self)
             self.socket.connected.connect(self._connected)
             self.socket.disconnected.connect(self._disconnected)
             self.socket.errorOccurred.connect(self._socket_error)
             self.socket.readyRead.connect(self._read_greeting)
             self.frame_ready.connect(self._write_frame)
+            # The adb probe runs on a Python worker thread. QTimer.singleShot
+            # must be armed on this object's GUI thread, so retries cross back
+            # through a queued signal instead of creating a timer in a thread
+            # with no Qt event loop.
+            self.probe_retry.connect(self._schedule_guest_camera_probe_retry)
             self._greeting_grace = QTimer(self)
             self._greeting_grace.setSingleShot(True)
             self._greeting_grace.timeout.connect(self._greeting_timed_out)
@@ -314,6 +328,9 @@ if CAMERA_STACK:
             self._device = device
             self.link.reset()
             self._probed_guest = False
+            self._guest_probe_attempts = 0
+            self._guest_probe_retry_pending = False
+            self._last_guest_camera_note = None
             self.status.emit(f"Waiting for the guest camera bridge: {self.device}")
             self._open_connection()
             self._wait_report.start()
@@ -437,6 +454,8 @@ if CAMERA_STACK:
 
         def stop(self):
             """Release the webcam and the connection to the guest."""
+            self._probed_guest = True
+            self._guest_probe_retry_pending = False
             self._release_camera()
             self._greeting_grace.stop()
             self._wait_report.stop()
@@ -485,8 +504,32 @@ if CAMERA_STACK:
         def _probe_guest_camera(self):
             if self._probed_guest or not self.adb or not self.target:
                 return
+            if self._guest_probe_attempts >= CAMERA_PROBE_MAX_ATTEMPTS:
+                self._probed_guest = True
+                return
+            self._guest_probe_attempts += 1
             self._probed_guest = True
+            self._guest_probe_retry_pending = False
             threading.Thread(target=self._run_guest_camera_probe, daemon=True).start()
+
+        def _schedule_guest_camera_probe_retry(self):
+            if (not self.running or not self.adb or not self.target or
+                    self._guest_probe_retry_pending or
+                    self._guest_probe_attempts >= CAMERA_PROBE_MAX_ATTEMPTS):
+                return
+            self._guest_probe_retry_pending = True
+            QTimer.singleShot(CAMERA_PROBE_RETRY_MS, self._retry_guest_camera_probe)
+
+        def _retry_guest_camera_probe(self):
+            # A successful probe or stop() logically cancels an already queued
+            # timer by clearing this flag; the callback then becomes a no-op.
+            if not self._guest_probe_retry_pending:
+                return
+            self._guest_probe_retry_pending = False
+            if not self.running:
+                return
+            self._probed_guest = False
+            self._probe_guest_camera()
 
         def _run_guest_camera_probe(self):
             if not self.adb or not self.target:
@@ -495,16 +538,23 @@ if CAMERA_STACK:
                 result = run([self.adb, "-s", self.target, "shell", CAMERA_PROBE_SHELL],
                              timeout=30)
             except Exception:
+                self.probe_retry.emit()
                 return
             count, abilist, provider = parse_guest_camera_probe(result.stdout)
             if count is None:
+                self.probe_retry.emit()
                 return
             if count:
+                self._guest_probe_retry_pending = False
                 self.status.emit(f"The guest exposes {count} camera device(s) to Android")
                 return
-            self.status.emit(guest_camera_hal_note(
+            note = guest_camera_hal_note(
                 count, abilist, provider,
-                external_provider=parse_guest_external_camera_provider(result.stdout)))
+                external_provider=parse_guest_external_camera_provider(result.stdout))
+            if note and note != self._last_guest_camera_note:
+                self._last_guest_camera_note = note
+                self.status.emit(note)
+            self.probe_retry.emit()
 
         def _disconnected(self):
             if self.camera is None and self._device is None:

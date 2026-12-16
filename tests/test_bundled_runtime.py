@@ -10,6 +10,10 @@ from androidbox.runtime import VMConfig, build_command, executable, normalize_ar
 from androidbox.adb import executable as adb_executable
 
 
+AARCH64_ELF_HEADER = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x03\x00\xb7\x00"
+X86_64_ELF_HEADER = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x03\x00\x3e\x00"
+
+
 class BundledRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -79,6 +83,23 @@ class BundledRuntimeTests(unittest.TestCase):
         blockdev = json.loads(command[device - 2])
         self.assertIs(blockdev["read-only"], True)
         self.assertEqual(blockdev["file"]["filename"], str(images.resolve()))
+
+    def write_camera_hal(self, header):
+        path = self.root / "guest/camera-hal/build" / bundled.CAMERA_HAL
+        path.parent.mkdir(parents=True)
+        path.write_bytes(header)
+        return path
+
+    def test_verify_camera_hal_accepts_aarch64(self):
+        path = self.write_camera_hal(AARCH64_ELF_HEADER)
+        described = bundled.verify_camera_hal()
+        self.assertEqual(described["path"], str(path))
+        self.assertEqual(described["bytes"], len(AARCH64_ELF_HEADER))
+
+    def test_verify_camera_hal_rejects_a_64bit_x86_provider(self):
+        self.write_camera_hal(X86_64_ELF_HEADER)
+        with self.assertRaisesRegex(ValueError, "AArch64"):
+            bundled.verify_camera_hal()
 
     def test_verify_images_requires_the_bundled_disk(self):
         with self.assertRaisesRegex(ValueError, "Missing bundled Android image disk"):

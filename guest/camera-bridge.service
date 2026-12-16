@@ -2,6 +2,7 @@
 Description=AndroidBox guest camera bridge (feeds the Android camera app)
 After=androidbox-container.service
 Requires=androidbox-container.service
+PartOf=androidbox-container.service
 
 [Service]
 Type=simple

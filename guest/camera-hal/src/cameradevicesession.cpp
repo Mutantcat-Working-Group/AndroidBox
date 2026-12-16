@@ -1509,7 +1509,8 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
     const MetadataView requestSettings(request.settings);
     const int32_t orientation = jpegOrientationFor(requestSettings);
     int32_t jpegStreamId = -1;
-    size_t jpegBytes = 0;
+    int32_t jpegWidth = 0;
+    int32_t jpegHeight = 0;
     for (auto& attached : request.buffers) {
         const int32_t streamId = attached.first;
         const CachedBuffer& handle = attached.second;
@@ -1535,7 +1536,8 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
         }
         if (filled && stream->isBlob) {
             jpegStreamId = streamId;
-            jpegBytes = bytes;
+            jpegWidth = stream->width;
+            jpegHeight = stream->height;
         }
         result.outputBuffers.push_back(std::move(buffer));
     }
@@ -1582,8 +1584,14 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
     metadata.addByte(ANDROID_REQUEST_PIPELINE_DEPTH, &pipelineDepth, 1);
     metadata.addInt32(ANDROID_JPEG_ORIENTATION, &orientation, 1);
     if (jpegStreamId >= 0) {
-        const int32_t size = static_cast<int32_t>(jpegBytes);
-        metadata.addInt32(ANDROID_JPEG_SIZE, &size, 1);
+        // ANDROID_JPEG_SIZE is the encoded image's [width, height], not its
+        // byte count. The encoder rotates quarter-turn JPEGs, so report the
+        // dimensions in the same orientation as the encoded picture.
+        int32_t jpegSize[2] = {jpegWidth, jpegHeight};
+        if (orientation == 90 || orientation == 270) {
+            std::swap(jpegSize[0], jpegSize[1]);
+        }
+        metadata.addInt32(ANDROID_JPEG_SIZE, jpegSize, 2);
     }
     result.result.metadata = metadata.build();
 

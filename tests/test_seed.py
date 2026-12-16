@@ -183,6 +183,15 @@ class SeedTests(unittest.TestCase):
             path = Path(directory) / "androidbox-aarch64-seed.iso"
             seed.write_seed(path, "aarch64", root=root)
             self.assertTrue(seed.seed_matches(path, "aarch64", root=root))
+            _, first_files = seed.read_iso(path)
+            first_stamp = seed.seed_version(path)
+            first_user_data = first_files["USER-DATA"].decode("utf-8")
+            self.assertIn(f'marker="$state/.provisioned-{first_stamp}"', first_user_data)
+            self.assertIn(
+                f"ConditionPathExists=!/var/lib/androidbox/.provisioned-{first_stamp}",
+                first_user_data,
+                "the systemd gate must use the payload stamp, not only the app version",
+            )
 
             # Same application version, different payload.
             (root / "guest" / "provision.sh").write_text("echo new\n", encoding="utf-8")
@@ -190,6 +199,16 @@ class SeedTests(unittest.TestCase):
 
             refreshed = seed.ensure_seed(path, "aarch64", root=root)
             self.assertTrue(seed.seed_matches(refreshed, "aarch64", root=root))
+            _, second_files = seed.read_iso(refreshed)
+            second_stamp = seed.seed_version(refreshed)
+            second_user_data = second_files["USER-DATA"].decode("utf-8")
+            self.assertNotEqual(first_stamp, second_stamp)
+            self.assertIn(f'marker="$state/.provisioned-{second_stamp}"', second_user_data)
+            self.assertIn(
+                f"ConditionPathExists=!/var/lib/androidbox/.provisioned-{second_stamp}",
+                second_user_data,
+            )
+            self.assertNotIn(first_stamp, second_user_data)
 
     def test_payload_follows_symlinked_entries_instead_of_storing_the_link(self):
         # The frozen macOS bundle keeps the payload in Contents/Resources and

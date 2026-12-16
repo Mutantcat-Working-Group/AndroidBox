@@ -82,6 +82,7 @@ EOF
 camera_device=""
 camera_bridge=0
 rm -f /etc/modprobe.d/androidbox-video.conf
+rm -f /etc/modules-load.d/androidbox-video.conf
 select_capture_node() {
     local label=$1 attempt node info
     for attempt in $(seq 1 20); do
@@ -241,21 +242,35 @@ install_camera_hal() {
         echo "NOTE: no camera provider binary was built for this guest; Android camera apps will enumerate no device. $camera_preview_note" >&2
         return 0
     fi
+    local camera_hal_binary="$camera_hal_overlay/bin/hw/android.hardware.camera.provider@2.4-external-service"
+    local camera_hal_manifest="$camera_hal_overlay/etc/vintf/manifest/android.hardware.camera.provider@2.4-external-service.xml"
+    local camera_hal_rc="$camera_hal_overlay/etc/init/android.hardware.camera.provider@2.4-external-service.rc"
+    # This function is invoked in a || list below, which disables bash's
+    # errexit inside it. Every critical step must therefore fail explicitly;
+    # otherwise a partial install can print the success line and let the
+    # first-boot script commit its provisioned marker.
     install -d "$camera_hal_overlay/bin/hw" "$camera_hal_overlay/etc/vintf/manifest" \
-        "$camera_hal_overlay/etc/init"
-    install -m 0755 "$camera_hal_source" "$camera_hal_overlay/bin/hw/"
+        "$camera_hal_overlay/etc/init" || return 1
+    install -m 0755 "$camera_hal_source" "$camera_hal_overlay/bin/hw/" || return 1
     install -m 0644 "$source_dir/guest/camera-hal/deploy/android.hardware.camera.provider@2.4-external-service.xml" \
-        "$camera_hal_overlay/etc/vintf/manifest/"
+        "$camera_hal_overlay/etc/vintf/manifest/" || return 1
     install -m 0644 "$source_dir/guest/camera-hal/deploy/android.hardware.camera.provider@2.4-external-service.rc" \
-        "$camera_hal_overlay/etc/init/"
+        "$camera_hal_overlay/etc/init/" || return 1
     if [[ -n $camera_device && $camera_device != /dev/video0 ]]; then
-        sed -i "s#/dev/video0#$camera_device#" \
-            "$camera_hal_overlay/etc/init/android.hardware.camera.provider@2.4-external-service.rc"
+        sed -i "s#/dev/video0#$camera_device#" "$camera_hal_rc" || return 1
+    fi
+    if [[ ! -x $camera_hal_binary || ! -f $camera_hal_manifest || ! -f $camera_hal_rc ]]; then
+        echo "ERROR: the external camera provider installation is incomplete." >&2
+        return 1
+    fi
+    if ! grep -q -- "--device=$camera_device" "$camera_hal_rc"; then
+        echo "ERROR: the external camera provider is not pointed at $camera_device." >&2
+        return 1
     fi
     echo "Installed the external camera provider into the vendor overlay."
 }
 if [[ -n $camera_device ]]; then
-    install_camera_hal || echo "WARNING: the camera provider could not be installed." >&2
+    install_camera_hal || exit 1
 else
     # Do not leave a provider from an earlier provision announcing a camera
     # whose node has disappeared or could not be configured.

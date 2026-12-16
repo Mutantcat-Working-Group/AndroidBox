@@ -196,10 +196,10 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
     builder.addInt32(ANDROID_REQUEST_PARTIAL_RESULT_COUNT, &partialResultCount, 1);
     const uint8_t pipelineDepth = 4;
     builder.addByte(ANDROID_REQUEST_PIPELINE_MAX_DEPTH, &pipelineDepth, 1);
-    // android.request.maxNumOutputStreams is [normal-mode maximum,
-    // constrained-high-speed maximum, maximum stalling streams]. This provider
-    // handles three outputs in normal mode, no high-speed mode, and one BLOB.
-    const int32_t maxOutputStreams[3] = {3, 0, 1};
+    // android.request.maxNumOutputStreams is [raw maximum, processed
+    // non-stalling maximum, processed stalling maximum]. This provider handles
+    // no raw outputs, three processed preview outputs, and one stalling BLOB.
+    const int32_t maxOutputStreams[3] = {0, 3, 1};
     builder.addInt32(ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS, maxOutputStreams, 3);
     const int32_t maxInputStreams = 0;
     builder.addInt32(ANDROID_REQUEST_MAX_NUM_INPUT_STREAMS, &maxInputStreams, 1);

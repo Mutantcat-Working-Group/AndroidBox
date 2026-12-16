@@ -8,6 +8,10 @@ from unittest.mock import patch
 from scripts import package_desktop
 
 
+AARCH64_ELF_HEADER = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x03\x00\xb7\x00"
+X86_64_ELF_HEADER = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x03\x00\x3e\x00"
+
+
 class DmgPackagingTests(unittest.TestCase):
     def mount_output(self, *volumes):
         return "\n".join(f"/dev/disk4s1 on {volume} (hfs, local, journaled)" for volume in volumes)
@@ -146,7 +150,7 @@ class DmgPackagingTests(unittest.TestCase):
 class CameraHalPackagingTests(unittest.TestCase):
     name = "android.hardware.camera.provider@2.4-external-service"
 
-    def make_tree(self, root, source=b"new-hal", bundled=b"new-hal", mac=True):
+    def make_tree(self, root, source=AARCH64_ELF_HEADER, bundled=AARCH64_ELF_HEADER, mac=True):
         source_path = root / "guest/camera-hal/build" / self.name
         source_path.parent.mkdir(parents=True)
         source_path.write_bytes(source)
@@ -164,10 +168,20 @@ class CameraHalPackagingTests(unittest.TestCase):
             with patch.object(package_desktop, "ROOT", root):
                 package_desktop.verify_bundled_camera_hal(app)
 
+    def test_x86_64_camera_hal_is_rejected_even_when_source_matches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app, _source, _bundled = self.make_tree(
+                root, source=X86_64_ELF_HEADER, bundled=X86_64_ELF_HEADER)
+            with patch.object(package_desktop, "ROOT", root), \
+                    self.assertRaisesRegex(ValueError, "AArch64"):
+                package_desktop.verify_bundled_camera_hal(app, required=True)
+
     def test_stale_camera_hal_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            app, _source, _bundled = self.make_tree(root, bundled=b"old-hal")
+            app, _source, _bundled = self.make_tree(
+                root, bundled=AARCH64_ELF_HEADER + b"old-hal")
             with patch.object(package_desktop, "ROOT", root), \
                     self.assertRaisesRegex(ValueError, "does not match"):
                 package_desktop.verify_bundled_camera_hal(app)

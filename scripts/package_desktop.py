@@ -42,6 +42,9 @@ def verify_bundled_camera_hal(app, required=False):
     bundled = next((candidate for candidate in candidates if candidate.is_file()), None)
     if bundled is None:
         raise ValueError(f"PyInstaller output {app} does not contain the camera HAL; rebuild it")
+    from androidbox.bundled import verify_camera_hal_header
+    with bundled.open("rb") as stream:
+        verify_camera_hal_header(stream.read(20), bundled)
     source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
     bundled_hash = hashlib.sha256(bundled.read_bytes()).hexdigest()
     if source_hash != bundled_hash:

@@ -5,6 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -255,6 +256,58 @@ class CameraStreamTests(unittest.TestCase):
         self.assertIn(camera.CAMERA_PROBE_SHELL, command)
         self.assertEqual(reports, [camera.GUEST_CAMERA_HAL_NOT_UP_YET],
                          "the external provider in this probe is already 64-bit")
+
+    @unittest.skipUnless(camera.CAMERA_STACK, "QtMultimedia unavailable")
+    def test_the_probe_retries_while_the_external_provider_is_starting(self):
+        streamer = camera.CameraStreamer(7101)
+        streamer.set_guest_probe("/bundle/adb", "127.0.0.1:5555")
+        streamer._device = object()
+        reports = []
+        streamer.status.connect(reports.append)
+        waiting = subprocess.CompletedProcess(
+            [], 0, "Number of camera devices: 0\narm64-v8a\n"
+            "android.hardware.camera.provider@2.4-external-service\n", "")
+        ready = subprocess.CompletedProcess([], 0, "Number of camera devices: 1", "")
+        retries = []
+        with patch("androidbox.camera.run", side_effect=[waiting, ready]) as call, \
+                patch("androidbox.camera.threading.Thread") as thread, \
+                patch("androidbox.camera.QTimer.singleShot",
+                      side_effect=lambda delay, callback: retries.append(callback)):
+            thread.return_value.start.side_effect = streamer._run_guest_camera_probe
+            streamer._probe_guest_camera()
+            self.assertEqual(call.call_count, 1)
+            self.assertEqual(reports, [camera.GUEST_CAMERA_HAL_NOT_UP_YET])
+            self.assertEqual(len(retries), 1,
+                             "a zero count while the provider starts must not become permanent")
+            retries.pop()()
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(reports[-1], "The guest exposes 1 camera device(s) to Android")
+
+    @unittest.skipUnless(camera.CAMERA_STACK, "QtMultimedia unavailable")
+    def test_a_worker_probe_arms_its_retry_on_the_gui_thread(self):
+        streamer = camera.CameraStreamer(7101)
+        streamer.set_guest_probe("/bundle/adb", "127.0.0.1:5555")
+        streamer._device = object()
+        streamer._guest_probe_attempts = 1
+        waiting = subprocess.CompletedProcess(
+            [], 0, "Number of camera devices: 0\narm64-v8a\n"
+            "android.hardware.camera.provider@2.4-external-service\n", "")
+        timers = []
+        gui_thread = threading.get_ident()
+        with patch("androidbox.camera.run", return_value=waiting), \
+                patch("androidbox.camera.QTimer.singleShot",
+                      side_effect=lambda delay, callback:
+                      timers.append((threading.get_ident(), delay, callback))):
+            worker = threading.Thread(target=streamer._run_guest_camera_probe)
+            worker.start()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(timers, [],
+                             "the worker must not create a Qt timer without an event loop")
+            self.application.processEvents()
+        self.assertEqual(len(timers), 1)
+        self.assertEqual(timers[0][0], gui_thread)
+        self.assertEqual(timers[0][1], camera.CAMERA_PROBE_RETRY_MS)
 
     @unittest.skipUnless(camera.CAMERA_STACK, "QtMultimedia unavailable")
     def test_a_probe_that_cannot_run_stays_quiet(self):

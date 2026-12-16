@@ -214,8 +214,9 @@ fail() {{
 }}
 
 state=/var/lib/androidbox
-# The marker carries the seed version so upgrading guests re-provision instead
-# of pinning the broken (or simply older) result of an earlier first boot.
+# The marker carries the app version and payload fingerprint so both upgrades
+# and same-version camera/provider updates re-provision instead of pinning an
+# earlier first-boot result.
 marker="$state/.provisioned-{version}"
 if [[ -e $marker ]]; then
     exit 0
@@ -376,7 +377,10 @@ def write_seed(path, arch, version=None, root=None):
     stamp = f"{version}-{fingerprint}"
     write_iso(path, [
         ("meta-data", meta_data(arch, stamp).encode("utf-8")),
-        ("user-data", user_data(version).encode("utf-8")),
+        # The first-boot marker and its systemd condition must use the same
+        # payload stamp as meta-data. Using only the app version makes every
+        # same-version camera/provider update look already provisioned.
+        ("user-data", user_data(stamp).encode("utf-8")),
         ("network-config", network_config().encode("utf-8")),
         (PAYLOAD_ARCHIVE, payload),
         (VERSION_FILE, f"{stamp}\n".encode("utf-8")),
