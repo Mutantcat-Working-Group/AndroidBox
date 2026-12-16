@@ -358,7 +358,8 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
     return builder.build();
 }
 
-std::vector<uint8_t> buildDefaultRequestSettings(int templateType) {
+std::vector<uint8_t> buildDefaultRequestSettings(int templateType, uint32_t sensorWidth,
+                                                 uint32_t sensorHeight) {
     MetadataBuilder builder;
     const uint8_t aeMode = ANDROID_CONTROL_AE_MODE_ON;
     builder.addByte(ANDROID_CONTROL_AE_MODE, &aeMode, 1);
@@ -368,6 +369,16 @@ std::vector<uint8_t> buildDefaultRequestSettings(int templateType) {
     builder.addByte(ANDROID_CONTROL_AF_MODE, &afMode, 1);
     const uint8_t controlMode = ANDROID_CONTROL_MODE_AUTO;
     builder.addByte(ANDROID_CONTROL_MODE, &controlMode, 1);
+    // These three keys are advertised in AVAILABLE_REQUEST_KEYS, and the AIDL
+    // contract requires every request control field to be present in a default
+    // template. Leaving them out made the framework's own template incomplete.
+    const uint8_t effectMode = ANDROID_CONTROL_EFFECT_MODE_OFF;
+    builder.addByte(ANDROID_CONTROL_EFFECT_MODE, &effectMode, 1);
+    const uint8_t sceneMode = ANDROID_CONTROL_SCENE_MODE_DISABLED;
+    builder.addByte(ANDROID_CONTROL_SCENE_MODE, &sceneMode, 1);
+    const int32_t cropRegion[4] = {0, 0, static_cast<int32_t>(sensorWidth),
+                                   static_cast<int32_t>(sensorHeight)};
+    builder.addInt32(ANDROID_SCALER_CROP_REGION, cropRegion, 4);
     const uint8_t aberrationMode = ANDROID_COLOR_CORRECTION_ABERRATION_MODE_OFF;
     builder.addByte(ANDROID_COLOR_CORRECTION_ABERRATION_MODE, &aberrationMode, 1);
     const uint8_t edgeMode = ANDROID_EDGE_MODE_OFF;

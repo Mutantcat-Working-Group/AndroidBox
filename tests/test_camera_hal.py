@@ -356,7 +356,7 @@ class CameraHalDeployTests(unittest.TestCase):
         like a viewfinder.
         """
         characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
-        settings = characteristics.split("buildDefaultRequestSettings(int templateType)")[1]
+        settings = characteristics.split("std::vector<uint8_t> buildDefaultRequestSettings(", 1)[1]
         body = settings.split("return builder.build()")[0]
         # PREVIEW is the default, so it needs no branch of its own; the other
         # three templates each have to name their intent explicitly.
@@ -429,6 +429,24 @@ class CameraHalDeployTests(unittest.TestCase):
                       "the previous configuration's queue has to be taken, not left behind")
         self.assertIn("reportRequestError(request, -1)", configure)
 
+    def test_an_external_camera_is_announced_not_listed(self):
+        """The AIDL contract reserves getCameraIdList() for internal cameras.
+
+        An external device must be reported through the status-change callback,
+        and listing it in both places would announce it twice. The test reads the
+        contract itself so this rule is not left to memory of a different
+        provider.
+        """
+        contract = (HAL / "aidl" / "android" / "hardware" / "camera" / "provider" /
+                    "ICameraProvider.aidl").read_text(encoding="utf-8")
+        self.assertIn("must be reported through", contract)
+        self.assertIn("not in this list", contract)
+        provider = (HAL / "src" / "cameraprovider.cpp").read_text(encoding="utf-8")
+        listing = provider.split("CameraProvider::getCameraIdList(")[1]
+        listing = listing.split("::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("_aidl_return->clear()", listing)
+        self.assertIn("CameraDeviceStatus::PRESENT", provider)
+
     def test_a_photograph_is_stored_the_way_up_it_was_taken(self):
         """ANDROID_JPEG_ORIENTATION is the HAL's work, not the application's.
 
@@ -476,6 +494,46 @@ class CameraHalDeployTests(unittest.TestCase):
         # still away becomes a busy loop in a vendor process.
         failed = worker.split("if (!connect())", 1)[1].split("\n        }", 1)[0]
         self.assertIn("usleep", failed, "a failed reconnect has to wait before retrying")
+
+    def test_an_errored_request_returns_every_buffer_it_was_given(self):
+        """ERROR_REQUEST closes a frame, not the application's buffer queue.
+
+        The AIDL contract requires every output buffer of a request that fails
+        before processing to come back in BufferStatus.ERROR. Sending only the
+        error notification leaves the framework waiting for buffers that never
+        return, so after the first starved request there is nothing left for the
+        next one to submit.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        body = session.split("void CameraDeviceSession::reportRequestError(", 1)[1]
+        body = body.split("\nvoid CameraDeviceSession::", 1)[0]
+        self.assertIn("callback_->notify", body, "the framework must be told the request failed")
+        self.assertIn("callback_->processCaptureResult", body,
+                      "the buffers must come back with the error result")
+        self.assertIn("errorBuffer(attached.first, attached.second)", body,
+                      "every attached buffer has to be returned")
+        helper = session.split("StreamBuffer errorBuffer(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("BufferStatus::ERROR", helper)
+        self.assertIn("releaseFence", helper,
+                      "a buffer that was never written still has an acquire fence to return")
+        self.assertIn("dup(handle.acquireFenceFd)", helper)
+        self.assertLess(body.index("callback_->notify"), body.index("callback_->processCaptureResult"),
+                        "the error notification precedes the result that completes it")
+
+    def test_the_default_template_covers_every_advertised_request_key(self):
+        """The AIDL contract says a default template includes all request controls.
+
+        Advertising a request key and leaving it out of the template makes the
+        framework's own default incomplete, and an application that builds from
+        the template gets a setting the HAL never described.
+        """
+        characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
+        keys = characteristics.split("const int32_t requestKeys[] = {", 1)[1].split("};", 1)[0]
+        advertised = set(re.findall(r"ANDROID_[A-Z0-9_]+", keys))
+        template = characteristics.split("std::vector<uint8_t> buildDefaultRequestSettings(", 1)[1]
+        included = set(re.findall(r"builder\.add\w+\(\s*(ANDROID_[A-Z0-9_]+)", template))
+        self.assertFalse(advertised - included,
+                         f"advertised but absent from the template: {sorted(advertised - included)}")
 
     def test_no_callback_is_made_while_the_session_lock_is_held(self):
         """A callback is a call into the framework; it does not belong under the lock.

@@ -1471,3 +1471,34 @@ rotations against a frame that is asymmetric in size and content - a quarter tur
 that goes the wrong way looks correct on a square test frame - and the JPEG test
 checks that the stored dimensions follow the rotation. Both were checked against
 mutations: dropping the rotation and leaving it unsnapped are each caught.
+
+## An Error Closed The Frame But Kept Every Buffer (2026-12-16)
+
+`reportRequestError()` sent `notify(ERROR_REQUEST)` and nothing else. The AIDL
+contract for a request that never produced a frame is explicit: the notification
+closes the frame, and then **all** of its output buffers must be returned with
+`BufferStatus.ERROR`. Without them the framework never returns storage to the
+application's surface queue, so after the first starved request there is nothing
+for the next request to submit - which looks like a camera that worked for a
+moment and then stopped.
+
+Errored requests now return every attached buffer, with empty metadata and
+`partialResult = 0` because the result contains buffers only. A buffer that was
+never written carries its acquire fence out as the release fence; returning a
+null fence would let the framework reuse storage that the previous writer may
+still own. The same helper covers a stream id that is no longer configured and a
+buffer the fill path could not produce, so no branch can drop a buffer silently.
+
+The request template was also incomplete against its own advertisement:
+`ANDROID_CONTROL_EFFECT_MODE`, `ANDROID_CONTROL_SCENE_MODE` and
+`ANDROID_SCALER_CROP_REGION` were in `AVAILABLE_REQUEST_KEYS` but absent from
+`buildDefaultRequestSettings()`. They are present now, with the crop set to the
+full active array, and a test compares the advertised keys with the template so a
+new key cannot be advertised without a default. Both fixes were checked against
+mutations that remove the error result and the crop default.
+
+Finally, the provider's empty `getCameraIdList()` was checked against the AIDL
+contract rather than memory: external cameras must be announced through the
+status-change callback **and must not be listed** - only BACK and FRONT cameras
+belong in that list. The implementation was already right; a test now pins the
+rule and reads the contract to say so.

@@ -32,7 +32,8 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
 
 // Builds the default request settings for a template, which the framework uses
 // as the base of every capture request.
-std::vector<uint8_t> buildDefaultRequestSettings(int templateType);
+std::vector<uint8_t> buildDefaultRequestSettings(int templateType, uint32_t sensorWidth,
+                                                 uint32_t sensorHeight);
 
 }  // namespace camera
 }  // namespace androidbox

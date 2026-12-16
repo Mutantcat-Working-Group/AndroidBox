@@ -198,6 +198,24 @@ void closeQuietly(int fd) {
     }
 }
 
+// A buffer that was never written still has to go back to the framework, and
+// the acquire fence is the release fence until somebody waits on it: returning a
+// null fence here would let the framework reuse storage the writer may still own.
+::aidl::android::hardware::camera::device::StreamBuffer errorBuffer(
+        int32_t streamId, const CachedBuffer& handle) {
+    ::aidl::android::hardware::camera::device::StreamBuffer buffer;
+    buffer.streamId = streamId;
+    buffer.bufferId = kBufferIdNoBuffer;
+    buffer.status = ::aidl::android::hardware::camera::device::BufferStatus::ERROR;
+    if (handle.acquireFenceFd >= 0) {
+        const int duplicated = dup(handle.acquireFenceFd);
+        if (duplicated >= 0) {
+            buffer.releaseFence.fds.emplace_back(::ndk::ScopedFileDescriptor(duplicated));
+        }
+    }
+    return buffer;
+}
+
 }  // namespace
 
 CachedBuffer::~CachedBuffer() {
@@ -402,7 +420,8 @@ bool CameraDeviceSession::streamIsSupported(
 ::ndk::ScopedAStatus CameraDeviceSession::constructDefaultRequestSettings(
         ::aidl::android::hardware::camera::device::RequestTemplate in_type,
         ::aidl::android::hardware::camera::device::CameraMetadata* _aidl_return) {
-    _aidl_return->metadata = buildDefaultRequestSettings(static_cast<int>(in_type));
+    _aidl_return->metadata = buildDefaultRequestSettings(static_cast<int>(in_type), sensorWidth_,
+                                                        sensorHeight_);
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -791,6 +810,27 @@ void CameraDeviceSession::reportRequestError(const PendingRequest& request, int3
     message.errorCode = aidl::android::hardware::camera::device::ErrorCode::ERROR_REQUEST;
     error.set<NotifyMsg::Tag::error>(message);
     callback_->notify({error});
+
+    // The error closes the frame, but not the buffer queue. Every output buffer
+    // has to be returned as ERROR in the same frame number or the framework never
+    // gives it back to the application's surface queue, and the next request has
+    // no buffer left to submit. Metadata stays empty: after ERROR_REQUEST the
+    // contract allows only error buffers, no partial result.
+    ::aidl::android::hardware::camera::device::CaptureResult result;
+    result.frameNumber = request.frameNumber;
+    result.partialResult = 0;
+    result.inputBuffer.streamId = -1;
+    for (const auto& attached : request.buffers) {
+        result.outputBuffers.push_back(errorBuffer(attached.first, attached.second));
+    }
+    std::vector<::aidl::android::hardware::camera::device::CaptureResult> results;
+    results.push_back(std::move(result));
+    const auto returned = callback_->processCaptureResult(results);
+    if (!returned.isOk()) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                            "returning an errored request failed: %s",
+                            returned.getDescription().c_str());
+    }
 }
 
 void CameraDeviceSession::workerLoop() {
@@ -922,6 +962,7 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
         const Stream* stream = findStream(streamId);
         if (stream == nullptr) {
             reportBufferError(request, streamId);
+            result.outputBuffers.push_back(errorBuffer(streamId, handle));
             continue;
         }
         // The framework identifies the buffer it gets back by the frame number
@@ -932,7 +973,12 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
         buffer.bufferId = kBufferIdNoBuffer;
         size_t bytes = 0;
         const bool filled = fillStreamBuffer(*stream, handle, requestSettings, frame, &bytes);
-        buffer.status = filled ? BufferStatus::OK : BufferStatus::ERROR;
+        if (!filled) {
+            reportBufferError(request, streamId);
+            buffer = errorBuffer(streamId, handle);
+        } else {
+            buffer.status = BufferStatus::OK;
+        }
         if (filled && stream->isBlob) {
             jpegStreamId = streamId;
             jpegBytes = bytes;
@@ -954,6 +1000,7 @@ void CameraDeviceSession::deliverFrame(const FrameSource::Frame& frame, PendingR
             ANDROID_CONTROL_MODE,
             ANDROID_CONTROL_SCENE_MODE,
             ANDROID_CONTROL_VIDEO_STABILIZATION_MODE,
+            ANDROID_SCALER_CROP_REGION,
             ANDROID_COLOR_CORRECTION_ABERRATION_MODE,
             ANDROID_EDGE_MODE,
             ANDROID_NOISE_REDUCTION_MODE,
