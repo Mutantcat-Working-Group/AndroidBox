@@ -1749,3 +1749,44 @@ Verification for this round:
 
 No guest was booted. End-to-end acceptance still requires `dumpsys media.camera`
 enumeration and frames in a real camera application.
+
+## JPEG Transport, Capture, And Evidence Audits (2026-12-16)
+
+Fresh framework and provisioning audits found four remaining end-to-end risks.
+The bridge now reassembles complete JPEG SOI/EOI frames from the TCP stream, so
+fragmented or coalesced socket writes cannot publish partial pictures and queue
+overflow drops only whole frames. The vivid fallback now rewrites the provider's
+`--device=` argument to the same selected node as the bridge, preventing a
+`/dev/video1` bridge from feeding a `/dev/video0` provider.
+
+The HAL's BLOB descriptor now uses one row of `stream.bufferSize` bytes. Android
+13 rejects `AHARDWAREBUFFER_FORMAT_BLOB` descriptors whose height is not one, so
+the previous image-width/image-height description made every JPEG output fail
+buffer adoption even though preview worked.
+
+Diagnostics now distinguish webcam delivery from the built-in test pattern. The
+bridge exposes `/status` on its existing preview server with the current source,
+last host-frame age and frame counters. `camera_report.py` discovers the forwarded
+preview port from QEMU (or accepts `--preview-port`), records the installed HAL
+hash and init service state, keeps stream/request/frame lines from `dumpsys`, and
+only certifies host-camera delivery when the bridge reports a recent host frame.
+All-probe adb failures are reported as missing Android evidence rather than a
+missing `/vendor` provider.
+
+Packaging now refuses an arm64/aarch64 PyInstaller output whose bundled camera
+HAL is absent or differs from the source build. This prevents a stale
+`dist/AndroidBox.app` from being packaged after the HAL changes.
+
+Verification for this round:
+
+- Full unittest suite: 586 tests, OK (one skipped).
+- Camera/bridge/report/HAL/packaging suites: 156 tests, OK.
+- NDK r26c HAL build: exit 0, no reported warnings.
+- Ruff: no findings.
+- CI run `49729308875`: `validate`, both image builds, Ubuntu x86_64 and Ubuntu
+  aarch64 desktop builds passed; its aarch64 log selected NDK revision
+  `26.2.11394342` and its frozen verification included the camera HAL. The macOS
+  arm64 job was again cancelled before acquiring a runner.
+
+No guest was booted. End-to-end acceptance still requires `dumpsys media.camera`
+enumeration, a recent host-frame status, and frames in a real camera application.

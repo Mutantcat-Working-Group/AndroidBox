@@ -18,6 +18,8 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "camera_report.py"
 
@@ -112,6 +114,31 @@ class CameraReportTests(unittest.TestCase):
         self.assertIn("Number of camera devices: 1", text.split("== Camera provider")[0])
         self.assertIn("nothing matching", text)
 
+    def test_the_report_collects_installed_hashes_and_service_state(self):
+        report = load()
+        probes = {heading: arguments for heading, arguments, _keep in report.PROBES}
+        self.assertIn("sha256sum /vendor/bin/hw/android.hardware.camera.provider",
+                      " ".join(probes["Camera provider installed in /vendor"]))
+        self.assertIn("getprop init.svc.vendor.camera-external",
+                      " ".join(probes["Camera provider process"]))
+
+    def test_the_device_listing_keeps_stream_activity_evidence(self):
+        report = load()
+        with tempfile.TemporaryDirectory() as directory:
+            adb = Path(directory) / "adb"
+            adb.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  devices*) printf '%s\\n' 'List of devices attached' 'emulator-5555\tdevice';;\n"
+                "  *dumpsys*) printf '%s\\n' 'noise line' 'Number of camera devices: 1' "
+                "'stream 0 configured' 'request 7 completed';;\n"
+                "esac\n"
+                "exit 0\n", encoding="utf-8")
+            adb.chmod(adb.stat().st_mode | stat.S_IEXEC)
+            text = report.build_report(str(adb), None)
+        self.assertIn("stream 0 configured", text)
+        self.assertIn("request 7 completed", text)
+
     def test_the_conclusion_names_the_stage_that_failed(self):
         """Each verdict is decided by one fact, not by the absence of others."""
         report = load()
@@ -134,12 +161,77 @@ class CameraReportTests(unittest.TestCase):
                       " ".join(report.verdict(text(log="no frame arrived from /dev/video0"))))
         self.assertIn("could not be written",
                       " ".join(report.verdict(text(log="cannot lock the 3 plane graphics buffer"))))
-        self.assertIn("delivered frames", " ".join(report.verdict(text())))
+        self.assertIn("host source not established", " ".join(report.verdict(text())))
+        self.assertIn("returned buffers",
+                      " ".join(report.verdict(text(log="CameraHal: request 7 returned 2 buffers"))))
 
     def test_an_unreachable_guest_says_so_instead_of_guessing(self):
         report = load()
         text = report.build_report("/nonexistent/adb", None)
-        self.assertIn("adb could not reach the guest", " ".join(report.verdict(text)))
+        self.assertIn("adb could not reach", " ".join(report.verdict(text)))
+
+    def test_all_probe_failures_are_not_reported_as_a_missing_hal(self):
+        report = load()
+        with tempfile.TemporaryDirectory() as directory:
+            adb = Path(directory) / "adb"
+            adb.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  devices*) printf '%s\\n' 'List of devices attached';;\n"
+                "  *) echo 'device offline' >&2; exit 1;;\n"
+                "esac\n", encoding="utf-8")
+            adb.chmod(adb.stat().st_mode | stat.S_IEXEC)
+            text = report.build_report(str(adb), None)
+        conclusion = " ".join(report.verdict(text))
+        self.assertIn("could not reach", conclusion)
+        self.assertNotIn("not in /vendor", conclusion)
+
+    def test_the_preview_port_is_discovered_from_the_qemu_command_line(self):
+        report = load()
+        completed = SimpleNamespace(returncode=0, stdout=(
+            "/path/qemu-system-aarch64 -netdev user,id=n0,"
+            "hostfwd=tcp:127.0.0.1:43117-:7101,hostfwd=tcp:127.0.0.1:43118-:7100\n"),
+            stderr="")
+        with patch.object(report.subprocess, "run", return_value=completed):
+            self.assertEqual(report.find_preview_port(), 43117)
+
+    def test_the_preview_status_probe_formats_the_bridge_source(self):
+        report = load()
+        response = io.BytesIO(b'{"source":"pattern","last_host_frame_age_seconds":null,'
+                              b'"host_frames":0,"pattern_frames":12,"last_frame_bytes":1234}')
+        with patch.object(report.urllib.request, "urlopen", return_value=response):
+            text = report.probe_preview(7101)
+        self.assertIn("source: pattern", text)
+        self.assertIn("host frames: 0", text)
+        self.assertIn("pattern frames: 12", text)
+
+    def test_the_report_includes_the_host_bridge_status(self):
+        report = load()
+        with tempfile.TemporaryDirectory() as directory:
+            adb = str(StubAdb(directory).path)
+            with patch.object(report, "probe_preview", return_value="  source: host"):
+                text = report.build_report(adb, None, preview_port=7101)
+        self.assertIn("== Host camera bridge status ==", text)
+        self.assertIn("source: host", text)
+
+    def test_the_conclusion_separates_host_frames_from_the_test_pattern(self):
+        report = load()
+
+        def text(bridge):
+            return ("AndroidBox camera report\n"
+                    "\n== Camera devices Android knows about ==\n  Number of camera devices: 1\n"
+                    "\n== Camera provider installed in /vendor ==\n  camera.provider\n"
+                    "\n== Camera provider binder service ==\n  camera.provider\n"
+                    "\n== Provider and camera service log ==\n"
+                    "  CameraHal: request 7 returned 2 buffers\n"
+                    f"\n== Host camera bridge status ==\n  {bridge}\n")
+
+        self.assertIn("host frames",
+                      " ".join(report.verdict(text("source: host\n  last host frame age seconds: 0.2"))))
+        self.assertIn("test pattern",
+                      " ".join(report.verdict(text("source: pattern\n  host frames: 0"))))
+        self.assertIn("host source not established",
+                      " ".join(report.verdict(text("preview port not found"))))
 
     def test_the_saved_report_includes_the_conclusion(self):
         report = load()

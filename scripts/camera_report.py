@@ -1,11 +1,12 @@
 """Collect the evidence needed to tell a camera problem from a camera absence.
 
-Diagnosing an Android camera that does not work needs four facts that live in
-four different places: whether the provider is installed into the vendor overlay,
+Diagnosing an Android camera that does not work needs facts that live in
+different places: whether the provider is installed into the vendor overlay,
 whether Android started it and found a device, whether the loopback node carries
-a format the provider can read, and what the provider itself logged while frames
-were being requested. Asking for them one command at a time is how a report ends
-up missing the one that mattered.
+a format the provider can read, what the provider itself logged while frames
+were being requested, and whether the bridge's latest picture came from the
+webcam or its test pattern. Asking for them one command at a time is how a report
+ends up missing the one that mattered.
 
 This script runs all of them over adb against a running guest and prints one
 report. It reads and reports only; nothing on the guest is changed.
@@ -21,11 +22,14 @@ PATH.
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+import urllib.request
 
 REPORT_ROOT = Path(__file__).resolve().parent.parent
 ADB_CANDIDATES = (
@@ -43,18 +47,22 @@ PROBES = (
      ["shell", "getprop", "ro.product.cpu.abilist"]),
     ("Camera devices Android knows about",
      ["shell", "dumpsys", "media.camera"],
-     ("camera devices", "Camera 0 information", "Number of camera")),
+     ("camera devices", "Camera 0 information", "Number of camera", "stream", "request",
+       "frame", "client")),
     ("Camera provider installed in /vendor",
      ["shell", "sh", "-c", "ls -l /vendor/bin/hw | grep -i camera; "
                            "ls -l /vendor/etc/vintf/manifest | grep -i camera; "
-                           "ls -l /vendor/etc/init | grep -i camera"],
+                           "ls -l /vendor/etc/init | grep -i camera; "
+                           "sha256sum /vendor/bin/hw/android.hardware.camera.provider@2.4-external-service "
+                           "2>/dev/null"],
      None),
     ("Camera provider binder service",
       ["shell", "sh", "-c", "service list | grep -i 'camera.provider' || "
                             "echo 'no camera provider service'"],
       None),
     ("Camera provider process",
-     ["shell", "sh", "-c", "ps -A | grep -i camera || echo 'no camera process'"],
+     ["shell", "sh", "-c", "getprop init.svc.vendor.camera-external; "
+                           "ps -A | grep -i camera || echo 'no camera process'"],
      None),
     ("Loopback node and its format",
      ["shell", "sh", "-c", "ls -l /dev/video* 2>/dev/null || echo 'no video node'; "
@@ -80,6 +88,53 @@ def find_adb(explicit: str | None = None) -> str:
     if found:
         return found
     raise SystemExit("adb was not found. Pass --adb, set ANDROIDBOX_ADB, or put adb on PATH.")
+
+
+def find_preview_port() -> int | None:
+    """Find the host-side QEMU forwarding for the bridge's preview/status port."""
+    override = os.environ.get("ANDROIDBOX_CAMERA_PREVIEW_PORT")
+    if override:
+        try:
+            return int(override)
+        except ValueError:
+            return None
+    for command in (["ps", "-ax", "-o", "command="], ["ps", "-ef"]):
+        try:
+            completed = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        for line in completed.stdout.splitlines():
+            if "qemu-system" not in line:
+                continue
+            match = re.search(r"hostfwd=tcp:127\.0\.0\.1:(\d+)-:7101(?:\D|$)", line)
+            if match:
+                return int(match.group(1))
+    return None
+
+
+def probe_preview(port: int | None) -> str:
+    """Read the bridge's own host-vs-test-pattern status over its forwarded port."""
+    if port is None:
+        return "  (preview port not found; pass --preview-port)"
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=5) as response:
+            status = json.loads(response.read())
+    except (OSError, ValueError) as error:
+        return f"  (the preview status probe failed: {error})"
+    if not isinstance(status, dict):
+        return "  (the preview status probe returned invalid JSON)"
+    age = status.get("last_host_frame_age_seconds")
+    try:
+        age_text = "unknown" if age is None else f"{float(age):.3f}"
+    except (TypeError, ValueError):
+        age_text = "unknown"
+    return "\n".join((
+        f"  source: {status.get('source', 'unknown')}",
+        f"  last host frame age seconds: {age_text}",
+        f"  host frames: {status.get('host_frames', 0)}",
+        f"  pattern frames: {status.get('pattern_frames', 0)}",
+        f"  last frame bytes: {status.get('last_frame_bytes', 0)}",
+    ))
 
 
 def adb_serial(adb: str) -> str | None:
@@ -136,16 +191,26 @@ def verdict(report: str) -> list[str]:
     report that answers none of the questions says so - which is itself the useful
     answer, because it means the guest never got far enough to have an opinion.
     """
-    probes = [part for part in report.split("\n== ")[1:]]
-    unreachable = [part for part in probes if "the probe could not run" in part]
+    probes = [part for part in report.split("\n== ")[1:]
+              if not part.startswith("Host camera bridge status ==")]
+    failure_markers = ("the probe could not run", "the probe timed out", "the probe failed")
+    unreachable = [part for part in probes
+                   if any(marker in part for marker in failure_markers)]
     if probes and len(unreachable) == len(probes):
-        return ["adb could not reach the guest at all; start it, or pass --adb. "
-                "Nothing above came from Android."]
+        return ["adb could not reach a usable Android device; start it, authorize adb, or pass "
+                "--adb. Nothing above came from Android, so no camera stage can be diagnosed."]
 
     installed = section(report, "Camera provider installed in /vendor").lower()
     binder = section(report, "Camera provider binder service").lower()
     devices = section(report, "Camera devices Android knows about")
     log = section(report, "Provider and camera service log")
+    bridge = section(report, "Host camera bridge status")
+    source_match = re.search(r"^\s*source:\s*(\S+)", bridge, re.MULTILINE)
+    age_match = re.search(
+        r"^\s*last host frame age seconds:\s*([0-9]+(?:\.[0-9]+)?)", bridge, re.MULTILINE)
+    bridge_source = source_match.group(1) if source_match else "unknown"
+    recent_host = (bridge_source == "host" and age_match is not None
+                   and float(age_match.group(1)) <= 5.0)
 
     # The installed provider is one specific file; looking for the word "camera"
     # matches the probe's own "(nothing matching)" and would hide the case.
@@ -173,18 +238,34 @@ def verdict(report: str) -> list[str]:
     if "not supported" in log.lower():
         return ["the provider refused a stream configuration: the app asked for a format or size "
                 "it does not advertise, and the log line names which."]
+    if "returned " in log and "buffers" in log and "returned 0 buffers" not in log:
+        if recent_host:
+            return ["host frames reached the provider and were returned to CameraService; a "
+                    "visible preview in the camera app completes the end-to-end check."]
+        if bridge_source == "pattern":
+            return ["the provider returned buffers, but the bridge reports the test pattern only; "
+                    "this proves the HAL path, not webcam end-to-end delivery."]
+        return ["the provider returned buffers to CameraService, but host source not established "
+                "by this report; check the bridge status or pass --preview-port."]
     if "got a" in log and "frame" in log:
-        return ["a device exists and the provider is logging delivered frames; the pipeline is "
-                "carrying data, so a black preview from here is on the app's side."]
+        if recent_host:
+            return ["host frames reached the provider; a visible preview in the camera app "
+                    "completes the end-to-end check."]
+        if bridge_source == "pattern":
+            return ["the provider saw frames, but the bridge reports the test pattern only; this "
+                    "proves the HAL path, not webcam end-to-end delivery."]
+        return ["the provider saw frames, but host source not established by this report; "
+                "check the bridge status or pass --preview-port."]
     return ["a device exists and nothing in the log names a failure. The report above is what "
             "there is to go on."]
 
 
-def build_report(adb: str, serial: str | None) -> str:
+def build_report(adb: str, serial: str | None, preview_port: int | None = None) -> str:
     described = serial or "the only attached device"
     sections = [f"AndroidBox camera report\nadb: {adb}\nserial: {described}"]
     for heading, arguments, keep in PROBES:
         sections.append(f"\n== {heading} ==\n{probe(adb, serial, arguments, keep)}")
+    sections.append(f"\n== Host camera bridge status ==\n{probe_preview(preview_port)}")
     return "\n".join(sections) + "\n"
 
 
@@ -192,9 +273,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--adb", help="path to the adb to use")
     parser.add_argument("--save", help="write the report here as well as printing it")
+    parser.add_argument("--preview-port", type=int,
+                        help="host port forwarded to the camera bridge preview/status service")
     options = parser.parse_args(argv)
     adb = find_adb(options.adb)
-    report = build_report(adb, adb_serial(adb))
+    preview_port = options.preview_port or find_preview_port()
+    report = build_report(adb, adb_serial(adb), preview_port)
     conclusion = "\n".join(verdict(report))
     print(report)
     print("== Conclusion ==\n" + conclusion)

@@ -880,14 +880,21 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
     // description, which is why the real format is read back with
     // AHardwareBuffer_describe() below rather than trusted from here.
     AHardwareBuffer_Desc description = {};
-    description.width = static_cast<uint32_t>(stream.width);
-    description.height = static_cast<uint32_t>(stream.height);
+    // Camera3 allocates BLOB outputs as one row of bufferSize bytes. The
+    // platform rejects a BLOB descriptor with image height != 1, so using the
+    // JPEG stream's width/height here makes every still capture fail adoption.
+    description.width = stream.isBlob
+            ? static_cast<uint32_t>(stream.bufferSize)
+            : static_cast<uint32_t>(stream.width);
+    description.height = stream.isBlob ? 1 : static_cast<uint32_t>(stream.height);
     description.layers = 1;
     description.format = streamAHardwareBufferFormat(stream.isBlob,
                                                      static_cast<int32_t>(stream.format));
     description.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
                         AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
-    description.stride = stream.isBlob ? 0 : static_cast<uint32_t>(stream.width);
+    description.stride = stream.isBlob
+            ? static_cast<uint32_t>(stream.bufferSize)
+            : static_cast<uint32_t>(stream.width);
     const int created = AHardwareBuffer_createFromHandle(
             &description, native, kHandleSemanticsDefault, &hardwareBuffer);
     if (created != 0) {

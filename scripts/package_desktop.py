@@ -1,6 +1,7 @@
 """Wrap a native PyInstaller output in an NSIS installer, signed DMG or AppImage."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -22,6 +23,31 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 VOLUME_NAME = "AndroidBox"
+CAMERA_HAL_NAME = "android.hardware.camera.provider@2.4-external-service"
+
+
+def verify_bundled_camera_hal(app, required=False):
+    """Refuse to package a PyInstaller app carrying an older camera provider."""
+    source = ROOT / "guest/camera-hal/build" / CAMERA_HAL_NAME
+    if not source.is_file():
+        # x86_64 guests keep the image's native provider and do not build this HAL.
+        if required:
+            raise ValueError(f"source camera HAL {source} is missing; build it before packaging")
+        return
+    relative = Path("guest/camera-hal/build") / CAMERA_HAL_NAME
+    candidates = (
+        app / "Contents/Frameworks" / relative,
+        app / "_internal" / relative,
+    )
+    bundled = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if bundled is None:
+        raise ValueError(f"PyInstaller output {app} does not contain the camera HAL; rebuild it")
+    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    bundled_hash = hashlib.sha256(bundled.read_bytes()).hexdigest()
+    if source_hash != bundled_hash:
+        raise ValueError(
+            f"bundled camera HAL {bundled} does not match {source} "
+            f"({bundled_hash} != {source_hash}); rebuild the PyInstaller output")
 
 
 def run(*command, **kwargs):
@@ -80,6 +106,8 @@ def package_mac(version, arch, output):
     app = ROOT / "dist/AndroidBox.app"
     if not app.is_dir():
         raise ValueError("Build dist/AndroidBox.app first")
+    if arch == "arm64":
+        verify_bundled_camera_hal(app, required=True)
     sign_app(app)
     target = output / f"AndroidBox-{version}-macOS-{arch}.dmg"
     with tempfile.TemporaryDirectory(prefix="androidbox-dmg-") as temporary:
@@ -134,6 +162,8 @@ def package_linux(version, output, appimagetool, arch):
         raise ValueError("--appimagetool is required on Linux")
     if arch not in ("x86_64", "aarch64"):
         raise ValueError(f"Unsupported Linux packaging architecture: {arch}")
+    if arch == "aarch64":
+        verify_bundled_camera_hal(ROOT / "dist/AndroidBox", required=True)
     target = output / f"AndroidBox-{version}-Linux-{arch}.AppImage"
     with tempfile.TemporaryDirectory(prefix="androidbox-appdir-") as temporary:
         appdir = Path(temporary) / "AndroidBox.AppDir"

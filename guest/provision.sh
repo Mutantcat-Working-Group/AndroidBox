@@ -203,6 +203,10 @@ install_camera_hal() {
         "$camera_hal_overlay/etc/vintf/manifest/"
     install -m 0644 "$source_dir/guest/camera-hal/deploy/android.hardware.camera.provider@2.4-external-service.rc" \
         "$camera_hal_overlay/etc/init/"
+    if [[ -n $camera_device && $camera_device != /dev/video0 ]]; then
+        sed -i "s#/dev/video0#$camera_device#" \
+            "$camera_hal_overlay/etc/init/android.hardware.camera.provider@2.4-external-service.rc"
+    fi
     echo "Installed the external camera provider into the vendor overlay."
 }
 install_camera_hal || echo "WARNING: the camera provider could not be installed." >&2

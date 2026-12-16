@@ -10,6 +10,7 @@ makes for itself.
 
 import importlib.util
 import http.client
+import json
 import queue
 import socket
 import sys
@@ -36,6 +37,10 @@ def wait_for(predicate, timeout=10.0, interval=0.02):
             return True
         time.sleep(interval)
     return predicate()
+
+
+def jpeg(payload):
+    return b"\xff\xd8" + payload + b"\xff\xd9"
 
 
 class FakeProcess:
@@ -68,6 +73,39 @@ class FakeProcess:
 
     def text(self):
         return bytes(self.written)
+
+
+class JpegFramerTests(unittest.TestCase):
+    def test_a_frame_split_at_every_marker_is_reassembled(self):
+        framer = bridge.JpegFramer()
+        frame = jpeg(b"fragmented")
+        self.assertEqual(framer.feed(frame[:1]), [])
+        self.assertEqual(framer.feed(frame[1:2]), [])
+        self.assertEqual(framer.feed(frame[2:-1]), [])
+        self.assertEqual(framer.feed(frame[-1:]), [frame])
+
+    def test_coalesced_frames_are_returned_separately_and_in_order(self):
+        framer = bridge.JpegFramer()
+        first, second = jpeg(b"one"), jpeg(b"two")
+        self.assertEqual(framer.feed(first + second), [first, second])
+
+    def test_junk_before_a_frame_is_discarded(self):
+        framer = bridge.JpegFramer()
+        frame = jpeg(b"clean")
+        self.assertEqual(framer.feed(b"noise" + frame), [frame])
+
+    def test_an_incomplete_frame_is_not_published(self):
+        framer = bridge.JpegFramer()
+        frame = jpeg(b"wait")
+        self.assertEqual(framer.feed(frame[:-1]), [])
+        self.assertEqual(framer.feed(frame[-1:]), [frame])
+
+    def test_an_oversized_partial_frame_resynchronizes_on_the_next_frame(self):
+        framer = bridge.JpegFramer()
+        with patch.object(bridge, "MAX_JPEG_BYTES", 16):
+            self.assertEqual(framer.feed(b"\xff\xd8" + b"x" * 32), [])
+            frame = jpeg(b"next")
+            self.assertEqual(framer.feed(frame), [frame])
 
 
 class FrameQueueTests(unittest.TestCase):
@@ -106,6 +144,21 @@ class LatestFrameTests(unittest.TestCase):
         threading.Timer(0.05, lambda: latest.publish(b"hello")).start()
         self.assertEqual(latest.take(1.0), b"hello")
 
+    def test_status_distinguishes_host_frames_from_the_test_pattern(self):
+        latest = bridge.Latest()
+        self.assertEqual(latest.status()["source"], "none")
+        latest.publish(b"HOST", source="host")
+        host = latest.status()
+        self.assertEqual(host["source"], "host")
+        self.assertEqual(host["host_frames"], 1)
+        self.assertLess(host["last_host_frame_age_seconds"], 1.0)
+        latest.publish(b"PATTERN", source="pattern")
+        pattern = latest.status()
+        self.assertEqual(pattern["source"], "pattern")
+        self.assertEqual(pattern["pattern_frames"], 1)
+        self.assertEqual(pattern["host_frames"], 1)
+        self.assertIsNotNone(pattern["last_host_frame_age_seconds"])
+
 
 class BridgeLinkTests(unittest.TestCase):
     def setUp(self):
@@ -139,10 +192,11 @@ class BridgeLinkTests(unittest.TestCase):
     def test_the_frames_the_host_sends_reach_the_queue(self):
         client = self.connect()
         self.assertEqual(self.greet(client), bridge.CAMERA_GREETING)
-        client.sendall(b"frame-one")
-        self.assertTrue(wait_for(lambda: self.latest.snapshot() == b"frame-one"))
-        client.sendall(b"frame-two")
-        self.assertTrue(wait_for(lambda: self.latest.snapshot() == b"frame-two"))
+        first, second = jpeg(b"frame-one"), jpeg(b"frame-two")
+        client.sendall(first)
+        self.assertTrue(wait_for(lambda: self.latest.snapshot() == first))
+        client.sendall(second)
+        self.assertTrue(wait_for(lambda: self.latest.snapshot() == second))
         time.sleep(0.2)
         drained = []
         while True:
@@ -150,7 +204,28 @@ class BridgeLinkTests(unittest.TestCase):
                 drained.append(self.frames.queue.get_nowait())
             except queue.Empty:
                 break
-        self.assertEqual(b"".join(drained), b"frame-oneframe-two")
+        self.assertEqual(drained, [first, second])
+
+    def test_tcp_fragmentation_never_publishes_a_partial_jpeg(self):
+        client = self.connect()
+        self.assertEqual(self.greet(client), bridge.CAMERA_GREETING)
+        frame = jpeg(b"split-over-tcp")
+        client.sendall(frame[:3])
+        time.sleep(0.2)
+        self.assertEqual(self.latest.snapshot(), b"")
+        self.assertTrue(self.frames.queue.empty())
+        client.sendall(frame[3:])
+        self.assertTrue(wait_for(lambda: self.latest.snapshot() == frame))
+        self.assertEqual(self.frames.queue.get_nowait(), frame)
+
+    def test_coalesced_tcp_frames_are_both_queued(self):
+        client = self.connect()
+        self.assertEqual(self.greet(client), bridge.CAMERA_GREETING)
+        first, second = jpeg(b"first"), jpeg(b"second")
+        client.sendall(first + second)
+        self.assertTrue(wait_for(lambda: self.latest.snapshot() == second))
+        self.assertEqual(self.frames.queue.get_nowait(), first)
+        self.assertEqual(self.frames.queue.get_nowait(), second)
 
     def test_a_host_that_disconnects_ends_the_link_without_side_effects(self):
         client = self.connect()
@@ -186,13 +261,13 @@ class BridgeAcceptLoopTests(unittest.TestCase):
         first.settimeout(5.0)
         with first:
             self.assertEqual(first.recv(len(bridge.CAMERA_GREETING)), bridge.CAMERA_GREETING)
-            first.sendall(b"from-one")
+            first.sendall(jpeg(b"from-one"))
         second = socket.create_connection(("127.0.0.1", port), timeout=5.0)
         second.settimeout(5.0)
         with second:
             self.assertEqual(second.recv(len(bridge.CAMERA_GREETING)), bridge.CAMERA_GREETING)
-            second.sendall(b"from-two")
-            self.assertTrue(wait_for(lambda: b"from-two" in latest.snapshot()))
+            second.sendall(jpeg(b"from-two"))
+            self.assertTrue(wait_for(lambda: jpeg(b"from-two") in latest.snapshot()))
         stop.set()
         self.assertTrue(wait_for(lambda: not thread.is_alive(), timeout=3.0))
 
@@ -396,6 +471,18 @@ class PreviewServerTests(unittest.TestCase):
         self.assertEqual(response.read(57),
                          b"Content-Type: image/jpeg\r\nContent-Length: 8\r\n\r\n"
                          b"JPEGDATA\r\n")
+
+    def test_the_status_endpoint_reports_the_frame_source(self):
+        self.latest.publish(b"PATTERN", source="pattern")
+        connection = self.connect()
+        connection.request("GET", "/status")
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Content-Type"), "application/json")
+        status = json.loads(response.read())
+        self.assertEqual(status["source"], "pattern")
+        self.assertEqual(status["pattern_frames"], 1)
+        self.assertEqual(status["last_frame_bytes"], len(b"PATTERN"))
 
     def test_an_unknown_route_is_not_found(self):
         connection = self.connect()

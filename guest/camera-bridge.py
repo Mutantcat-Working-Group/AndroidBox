@@ -17,6 +17,7 @@ webcam off until there is somebody to stream to.
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
 import queue
 import socket
@@ -42,6 +43,9 @@ TEST_PATTERN_INTERVAL = 0.2
 # Frames the encoder may sit behind the network; a faster host drops the oldest
 # frame instead of stalling the link that feeds the loopback camera.
 FRAME_QUEUE = 8
+# A webcam JPEG is far smaller than this; the cap only prevents a broken sender
+# from growing the reassembly buffer without bound.
+MAX_JPEG_BYTES = 8 * 1024 * 1024
 STILL_PATTERN = Path("/var/lib/androidbox/camera-pattern.jpg")
 PREVIEW_PAGE = b"""<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -62,15 +66,38 @@ class Latest:
         self.lock = threading.Lock()
         self.arrived = threading.Event()
         self.data = b""
+        self.source = "none"
+        self.last_host_frame = None
+        self.host_frames = 0
+        self.pattern_frames = 0
 
-    def publish(self, data):
+    def publish(self, data, source="host"):
         with self.lock:
             self.data = data
+            self.source = source
+            now = time.monotonic()
+            if source == "host":
+                self.last_host_frame = now
+                self.host_frames += 1
+            elif source == "pattern":
+                self.pattern_frames += 1
         self.arrived.set()
 
     def snapshot(self):
         with self.lock:
             return self.data
+
+    def status(self):
+        with self.lock:
+            age = None if self.last_host_frame is None else max(
+                0.0, time.monotonic() - self.last_host_frame)
+            return {
+                "source": self.source,
+                "last_host_frame_age_seconds": age,
+                "host_frames": self.host_frames,
+                "pattern_frames": self.pattern_frames,
+                "last_frame_bytes": len(self.data),
+            }
 
     def take(self, timeout):
         """Return the newest frame, or None when none arrived in time."""
@@ -78,6 +105,43 @@ class Latest:
             self.arrived.clear()
             return self.snapshot()
         return None
+
+
+class JpegFramer:
+    """Reassemble JPEG SOI/EOI frames from an arbitrary TCP byte stream."""
+
+    def __init__(self):
+        self.buffer = bytearray()
+
+    def feed(self, data):
+        frames = []
+        self.buffer.extend(data)
+        while True:
+            start = self.buffer.find(b"\xff\xd8")
+            if start < 0:
+                # A trailing FF may be the first half of the next SOI.
+                if self.buffer.endswith(b"\xff"):
+                    self.buffer[:] = self.buffer[-1:]
+                else:
+                    self.buffer.clear()
+                break
+            if start:
+                del self.buffer[:start]
+            end = self.buffer.find(b"\xff\xd9", 2)
+            if end >= 0:
+                frames.append(bytes(self.buffer[:end + 2]))
+                del self.buffer[:end + 2]
+                continue
+            if len(self.buffer) > MAX_JPEG_BYTES:
+                # Discard the incomplete frame and resynchronize on the next SOI.
+                next_start = self.buffer.find(b"\xff\xd8", 2)
+                if next_start < 0:
+                    self.buffer.clear()
+                else:
+                    del self.buffer[:next_start]
+                continue
+            break
+        return frames
 
 
 class FrameQueue:
@@ -199,7 +263,7 @@ class Encoder:
             if pattern and not self.write(pattern):
                 self.restart()
             elif pattern:
-                self.latest.publish(pattern)
+                self.latest.publish(pattern, source="pattern")
 
     def write(self, payload):
         """Hand one frame to the encoder; False when the encoder is gone."""
@@ -245,10 +309,24 @@ class PreviewHandler(BaseHTTPRequestHandler):
         route = self.path.split("?")[0]
         if route == "/snapshot.jpg":
             self.serve_snapshot()
+        elif route == "/status":
+            self.serve_status()
         elif route in ("/stream", "/"):
             self.serve_stream()
         else:
             self.send_error(404)
+
+    def serve_status(self):
+        body = json.dumps(self.server.store.status(), sort_keys=True).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def serve_snapshot(self):
         frame = self.server.store.snapshot()
@@ -324,20 +402,22 @@ def serve_connection(connection, frames, latest):
         return
     connection.settimeout(0.5)
     last_host_frame = time.monotonic()
+    framer = JpegFramer()
     while True:
         try:
-            payload = connection.recv(262144)
+            data = connection.recv(262144)
         except socket.timeout:
             if time.monotonic() - last_host_frame > IDLE_TOLERANCE:
                 break
             continue
         except OSError:
             break
-        if not payload:
+        if not data:
             break
-        frames.offer(payload)
-        latest.publish(payload)
-        last_host_frame = time.monotonic()
+        for frame in framer.feed(data):
+            frames.offer(frame)
+            latest.publish(frame)
+            last_host_frame = time.monotonic()
 
 
 def serve_camera(frames, latest, listener=None, stop=None):
@@ -371,7 +451,7 @@ def main():
     frames = FrameQueue(FRAME_QUEUE)
     latest = Latest()
     if STILL_PATTERN.is_file():
-        latest.publish(STILL_PATTERN.read_bytes())
+        latest.publish(STILL_PATTERN.read_bytes(), source="pattern")
     start_preview(latest)
     keep_device_format(video)
     writer = Encoder(video, frames, latest)

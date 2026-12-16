@@ -81,10 +81,12 @@ class DmgPackagingTests(unittest.TestCase):
 
             with patch.object(package_desktop, "ROOT", root), \
                     patch.object(package_desktop, "sign_app"), \
+                    patch.object(package_desktop, "verify_bundled_camera_hal") as verify_hal, \
                     patch.object(package_desktop, "run") as run, \
                     patch.object(package_desktop, "create_dmg", side_effect=capture) as create:
                 result = package_desktop.package_mac("1.0.20260921", "x86_64", output)
             self.assertEqual(result, image)
+            verify_hal.assert_not_called()
             # The staged folder becomes the image root, holding the app and the
             # Applications shortcut beside it.
             self.assertTrue(observed["shortcut"])
@@ -132,11 +134,69 @@ class DmgPackagingTests(unittest.TestCase):
             image = output / "AndroidBox-1.0.20260921-macOS-arm64.dmg"
             with patch.object(package_desktop, "ROOT", root), \
                     patch.object(package_desktop, "sign_app"), \
+                    patch.object(package_desktop, "verify_bundled_camera_hal") as verify_hal, \
                     patch.object(package_desktop, "run"), \
                     patch.object(package_desktop, "create_dmg", return_value=image), \
                     patch.object(package_desktop, "verify_dmg_image") as verify:
                 package_desktop.package_mac("1.0.20260921", "arm64", output)
             verify.assert_called_once_with(image)
+            verify_hal.assert_called_once_with(app, required=True)
+
+
+class CameraHalPackagingTests(unittest.TestCase):
+    name = "android.hardware.camera.provider@2.4-external-service"
+
+    def make_tree(self, root, source=b"new-hal", bundled=b"new-hal", mac=True):
+        source_path = root / "guest/camera-hal/build" / self.name
+        source_path.parent.mkdir(parents=True)
+        source_path.write_bytes(source)
+        app = root / ("dist/AndroidBox.app" if mac else "dist/AndroidBox")
+        relative = Path("guest/camera-hal/build") / self.name
+        bundled_path = app / ("Contents/Frameworks" if mac else "_internal") / relative
+        bundled_path.parent.mkdir(parents=True)
+        bundled_path.write_bytes(bundled)
+        return app, source_path, bundled_path
+
+    def test_matching_camera_hal_is_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app, _source, _bundled = self.make_tree(root)
+            with patch.object(package_desktop, "ROOT", root):
+                package_desktop.verify_bundled_camera_hal(app)
+
+    def test_stale_camera_hal_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app, _source, _bundled = self.make_tree(root, bundled=b"old-hal")
+            with patch.object(package_desktop, "ROOT", root), \
+                    self.assertRaisesRegex(ValueError, "does not match"):
+                package_desktop.verify_bundled_camera_hal(app)
+
+    def test_missing_bundled_camera_hal_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app, _source, bundled = self.make_tree(root)
+            bundled.unlink()
+            with patch.object(package_desktop, "ROOT", root), \
+                    self.assertRaisesRegex(ValueError, "does not contain"):
+                package_desktop.verify_bundled_camera_hal(app)
+
+    def test_x86_output_without_a_source_hal_is_not_required_to_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = root / "dist/AndroidBox"
+            app.mkdir(parents=True)
+            with patch.object(package_desktop, "ROOT", root):
+                package_desktop.verify_bundled_camera_hal(app)
+
+    def test_arm64_packaging_requires_the_source_hal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = root / "dist/AndroidBox.app"
+            app.mkdir(parents=True)
+            with patch.object(package_desktop, "ROOT", root), \
+                    self.assertRaisesRegex(ValueError, "source camera HAL"):
+                package_desktop.verify_bundled_camera_hal(app, required=True)
 
 
 if __name__ == "__main__":

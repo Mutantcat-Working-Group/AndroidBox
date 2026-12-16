@@ -89,6 +89,14 @@ class CameraHalDeployTests(unittest.TestCase):
         # The binary has to arrive executable, whatever mode the payload gave it.
         self.assertRegex(script, r"install -m 0755 \"\$camera_hal_source\"")
 
+    def test_provision_points_the_hal_at_the_selected_loopback_node(self):
+        script = PROVISION.read_text(encoding="utf-8")
+        self.assertEqual(script.count('sed -i "s#/dev/video0#$camera_device#"'), 2,
+                         "both the bridge and the HAL must follow the selected video node")
+        self.assertIn(
+            '"$camera_hal_overlay/etc/init/android.hardware.camera.provider@2.4-external-service.rc"',
+            script)
+
     def test_session_fills_the_buffers_the_framework_attaches(self):
         """The HAL stays off the HAL buffer manager, and that has to be explicit.
 
@@ -1081,6 +1089,16 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertIn("jpegWidth = width", fill)
         self.assertIn("jpegHeight = height", fill)
         self.assertIn("jpegStride = width", fill)
+
+    def test_blob_descriptor_is_one_row_of_the_configured_buffer_size(self):
+        """Android rejects BLOB descriptors whose height is not one."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        fill = session.split("bool CameraDeviceSession::fillStreamBuffer(", 1)[1]
+        fill = fill.split("\nvoid CameraDeviceSession::reportBufferError", 1)[0]
+        self.assertIn("description.width = stream.isBlob", fill)
+        self.assertIn("static_cast<uint32_t>(stream.bufferSize)", fill)
+        self.assertIn("description.height = stream.isBlob ? 1", fill)
+        self.assertIn("description.stride = stream.isBlob", fill)
 
     def test_blob_buffer_is_unlocked_after_the_jpeg_write(self):
         """A locked BLOB cannot be returned to the framework for decoding."""
