@@ -951,6 +951,16 @@ class CameraHalDeployTests(unittest.TestCase):
                         signal.index("queued.failed = true"),
                         "a stale signal must not fail requests from a new configuration")
 
+    def test_queued_stream_flush_unblocks_the_active_request(self):
+        """A targeted queued request must not wait behind an unrelated frame wait."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        signal = session.split("CameraDeviceSession::signalStreamFlush(", 1)[1]
+        signal = signal.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("bool activeTargets = false", signal)
+        self.assertIn("if (signalled && !activeRequests_.empty() && !activeTargets)", signal)
+        self.assertIn("activeRequests_.front()->failed = true", signal)
+        self.assertIn("activeRequests_.front()->errorStreamId = -1", signal)
+
     def test_empty_settings_repeat_the_previous_request(self):
         """CaptureRequest.aidl defines an empty settings blob as 'same as last'."""
         header = (HAL / "src" / "cameradevicesession.h").read_text(encoding="utf-8")

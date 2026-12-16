@@ -776,12 +776,22 @@ bool CameraDeviceSession::isClosed() {
             signalled = true;
         }
     }
+    bool activeTargets = false;
     for (const auto& active : activeRequests_) {
         if (targetsFlushedStream(*active)) {
             active->failed = true;
             active->errorStreamId = -1;
+            activeTargets = true;
             signalled = true;
         }
+    }
+    // If the targeted request is queued behind an unrelated active frame wait,
+    // fail that active request too. Otherwise cancelling its wait would look like
+    // starvation and fail the entire backlog instead of just reaching the
+    // designated stream promptly.
+    if (signalled && !activeRequests_.empty() && !activeTargets) {
+        activeRequests_.front()->failed = true;
+        activeRequests_.front()->errorStreamId = -1;
     }
     if (signalled) {
         frameSource_.cancelWait();

@@ -1721,8 +1721,11 @@ the HAL to return every buffer for the designated streams promptly, before
 CameraService sends `configureStreams()`. The session now marks requests that own
 a designated stream for failure and wakes the worker, which returns their buffers
 as ERROR through the normal FIFO result path. Empty, stale, and unmatched signals
-do not cancel unrelated requests. A cancelled flush wait is also distinguished
-from genuine frame starvation, so it no longer fails an unrelated backlog.
+do not cancel unrelated requests. If a targeted request is queued behind an
+unrelated active frame wait, that active request is failed too so the worker can
+reach the designated stream promptly; unrelated queued requests remain intact. A
+cancelled flush wait is also distinguished from genuine frame starvation, so it
+no longer fails the whole backlog.
 
 The same round audited the actual CI toolchain. The aarch64 image log showed the
 runner's preinstalled NDK `27.3.13750724`, while the local build used the intended
@@ -1734,8 +1737,8 @@ r27 override was rejected and the pinned r26c build completed successfully.
 
 Verification for this round:
 
-- Full unittest suite: 562 tests, OK (one skipped).
-- Camera host/contract tests: 84 tests, OK.
+- Full unittest suite: 563 tests, OK (one skipped).
+- Camera host/contract tests: 85 tests, OK.
 - NDK r26c HAL build: exit 0, no reported warnings; selected revision
   `26.2.11394342`.
 - Mismatched NDK override check: r27 candidate skipped, pinned r26c selected.
