@@ -1795,3 +1795,45 @@ Verification for this round:
 
 No guest was booted. End-to-end acceptance still requires `dumpsys media.camera`
 enumeration, a recent host-frame status, and frames in a real camera application.
+
+## Capture Fallback, Encoder Evidence, And Stream Flush Audits (2026-12-16)
+
+Fresh delivery-path and Camera3 contract audits found three remaining
+end-to-end blockers. Provisioning now selects a node only after `v4l2-ctl`
+reports both the expected card label and `Video Capture`; the vivid fallback
+must also establish and verify `YU12` before the provider is installed. Vivid
+keeps its own generator and explicitly disables the webcam bridge, so ffmpeg
+cannot be pointed at a capture-only node. Re-provisioning removes stale
+loopback module options, disables an old bridge service, and removes an old
+provider overlay when no usable capture node remains.
+
+Bridge status now separates network receipt from encoder delivery. A complete
+JPEG arriving over TCP still updates the preview immediately, but
+`written_source`, `host_writes`, `pattern_writes`, and the last host-write
+timestamps advance only after ffmpeg accepts the frame. `camera_report.py`
+uses epoch-formatted logcat timestamps and requires a provider frame/result
+after that host write; a recent TCP frame plus a historical provider line is
+no longer accepted as webcam end-to-end evidence. A camera-listener bind
+failure now exits nonzero so systemd's `Restart=on-failure` can recover it.
+
+`signalStreamFlush()` now records failure per designated stream instead of
+failing every output in a multi-stream request. The worker returns only the
+targeted buffers as `ERROR_BUFFER`/ERROR, keeps the other buffers inflight,
+and delivers their normal metadata and frame result. A whole-request
+`ERROR_REQUEST` is reserved for flush/close/queue pressure or a signal that
+targets every output. The worker also retries a cancelled wait instead of
+mistaking a stream flush for frame starvation, and atomically commits a
+request to normal delivery so a late signal cannot race the buffer fill.
+
+Verification for this round:
+
+- Full unittest suite: 593 tests, OK (one skipped).
+- Camera/bridge/report/HAL/packaging suites: 163 tests, OK.
+- NDK r26c HAL build: exit 0, no reported warnings; selected revision
+  `26.2.11394342`. The final binary is ELF64 AArch64, 792,952 bytes, SHA-256
+  `3f1f91623b0504c3bac9b943ec7014fbe60864decb0b814b1b390374d89b4106`.
+- Ruff, Python compilation, `bash -n`, and `git diff --check`: clean.
+
+No guest was booted. End-to-end acceptance still requires `dumpsys media.camera`
+enumeration above zero, recent host-written frame evidence correlated with a
+provider result, and frames in a real camera application.

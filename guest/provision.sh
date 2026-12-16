@@ -73,33 +73,70 @@ EOF
 
 # Android needs a video capture device. A v4l2loopback node is preferred
 # because the host webcam can be streamed into it by the desktop client; the
-# vivid fallback only shows a test pattern, but it still hands every camera app
-# a device that opens and streams instead of failing outright.
+# vivid fallback only shows its own test pattern. In both cases the provider
+# must receive a capture-capable node, not merely the first /dev/video* entry.
 #
 # exclusive_caps has to stay off. With it on, the node reports only Video
 # Output until a writer opens it, so the camera provider's capability check
 # fails and Android is left without a camera even though the bridge is running.
 camera_device=""
+camera_bridge=0
+rm -f /etc/modprobe.d/androidbox-video.conf
+select_capture_node() {
+    local label=$1 attempt node info
+    for attempt in $(seq 1 20); do
+        for node in /dev/video*; do
+            [[ -c $node ]] || continue
+            info=$(v4l2-ctl --device="$node" --all 2>/dev/null) || continue
+            grep -q "Video Capture" <<<"$info" || continue
+            grep -q "$label" <<<"$info" || continue
+            printf '%s\n' "$node"
+            return 0
+        done
+        sleep 0.5
+    done
+    return 1
+}
 if modprobe v4l2loopback video_nr=0 card_label="AndroidBox Camera" exclusive_caps=0 max_buffers=2; then
     cat > /etc/modprobe.d/androidbox-video.conf <<'EOF'
 options v4l2loopback video_nr=0 card_label="AndroidBox Camera" exclusive_caps=0 max_buffers=2
 EOF
     printf 'v4l2loopback\n' > /etc/modules-load.d/androidbox-video.conf
-    camera_device=/dev/video0
+    if camera_device=$(select_capture_node "AndroidBox Camera"); then
+        camera_bridge=1
+        # The bridge's ffmpeg process establishes YU12 when it writes the first
+        # frame. Setting it here as well shortens the provider's startup window.
+        v4l2-ctl --device="$camera_device" \
+            --set-fmt-video=width=640,height=480,pixelformat=YU12 \
+            >/dev/null 2>&1 || true
+    else
+        echo "WARNING: v4l2loopback created no AndroidBox capture node; camera disabled." >&2
+    fi
 elif modprobe vivid; then
     printf 'vivid\n' > /etc/modules-load.d/androidbox-video.conf
-    echo "WARNING: v4l2loopback unavailable; the camera shows a test pattern only." >&2
-    # vivid still has to hand the camera bridge a node that exists, or the
-    # bridge service silently stays disabled and the camera app has nothing.
-    for _ in $(seq 1 20); do
-        for node in /dev/video0 /dev/video1 /dev/video2 /dev/video3; do
-            [[ -c $node ]] && { camera_device=$node; break 2; }
-        done
-        sleep 0.5
-    done
-    [[ -n $camera_device ]] || echo "WARNING: vivid created no video node." >&2
+    echo "WARNING: v4l2loopback unavailable; the camera shows the vivid test pattern only." >&2
+    if camera_device=$(select_capture_node "vivid"); then
+        if v4l2-ctl --device="$camera_device" \
+                --set-fmt-video=width=640,height=480,pixelformat=YU12 >/dev/null 2>&1 && \
+                v4l2-ctl --device="$camera_device" --get-fmt-video 2>/dev/null | \
+                grep -q "YU12"; then
+            echo "Configured vivid capture node $camera_device as YU12."
+        else
+            echo "WARNING: could not configure $camera_device as YU12; camera disabled." >&2
+            camera_device=""
+        fi
+    else
+        echo "WARNING: vivid created no capture node; camera disabled." >&2
+    fi
+    # vivid generates the capture pattern itself. The webcam bridge must stay
+    # disabled: its ffmpeg output cannot feed a vivid capture node.
 else
     echo "WARNING: no video capture driver could be loaded." >&2
+fi
+if [[ $camera_bridge == 1 ]]; then
+    camera_preview_note="The webcam still reaches the Ubuntu layer, where the client preview and http://192.168.240.1:7101/ show it."
+else
+    camera_preview_note="No host-webcam bridge is enabled; the guest camera path is unavailable or limited to the vivid test pattern."
 fi
 
 # Release builds carry the Android archives on a read-only block device, so a
@@ -165,7 +202,7 @@ install -m 0644 "$source_dir/guest/net-portal.py" /usr/local/lib/androidbox/net-
 install -m 0644 "$source_dir/guest/net-portal.service" /etc/systemd/system/androidbox-net-portal.service
 install -m 0644 "$source_dir/guest/camera-bridge.py" /usr/local/lib/androidbox/camera-bridge.py
 install -m 0644 "$source_dir/guest/camera-bridge.service" /etc/systemd/system/androidbox-camera-bridge.service
-if [[ -n $camera_device && $camera_device != /dev/video0 ]]; then
+if [[ $camera_bridge == 1 && $camera_device != /dev/video0 ]]; then
     sed -i "s#/dev/video0#$camera_device#" /etc/systemd/system/androidbox-camera-bridge.service
 fi
 install -m 0644 "$source_dir/guest/greetd.toml" /etc/greetd/config.toml
@@ -193,7 +230,7 @@ install_camera_hal() {
     # the seed payload and PyInstaller stores it without one, and `install -m
     # 0755` below is what makes it executable in the guest.
     if [[ ! -f $camera_hal_source ]]; then
-        echo "NOTE: no camera provider binary was built for this guest; Android camera apps will enumerate no device. The webcam still reaches the Ubuntu layer, where the client preview and http://192.168.240.1:7101/ show it." >&2
+        echo "NOTE: no camera provider binary was built for this guest; Android camera apps will enumerate no device. $camera_preview_note" >&2
         return 0
     fi
     install -d "$camera_hal_overlay/bin/hw" "$camera_hal_overlay/etc/vintf/manifest" \
@@ -209,13 +246,22 @@ install_camera_hal() {
     fi
     echo "Installed the external camera provider into the vendor overlay."
 }
-install_camera_hal || echo "WARNING: the camera provider could not be installed." >&2
+if [[ -n $camera_device ]]; then
+    install_camera_hal || echo "WARNING: the camera provider could not be installed." >&2
+else
+    # Do not leave a provider from an earlier provision announcing a camera
+    # whose node has disappeared or could not be configured.
+    rm -f "$camera_hal_overlay/bin/hw/android.hardware.camera.provider@2.4-external-service" \
+        "$camera_hal_overlay/etc/vintf/manifest/android.hardware.camera.provider@2.4-external-service.xml" \
+        "$camera_hal_overlay/etc/init/android.hardware.camera.provider@2.4-external-service.rc"
+fi
 
 # The loopback node and the Android camera are two separate questions. The
-# bridge writes the webcam into /dev/video0 whatever the vendor image holds,
-# but an Android camera app only sees a device when a camera provider the
-# guest CPU can actually run is installed. Record what is in place here so the
-# log and a bug report can tell a missing HAL from an unrunnable one.
+# bridge writes the webcam into the selected capture node, while vivid keeps
+# its own generator and leaves the bridge disabled. An Android camera app only
+# sees a device when a camera provider the guest CPU can actually run is
+# installed. Record what is in place here so the log and a bug report can tell
+# a missing HAL from an unrunnable one.
 camera_hal_report=/var/lib/androidbox/camera-hal.txt
 audit_camera_hal() {
     local vendor="$preinstalled_images/vendor.img"
@@ -255,9 +301,9 @@ audit_camera_hal() {
     else
         printf 'camera HAL: %s\n' "$summary" > "$camera_hal_report"
         if [[ $summary == *"no camera provider"* || $summary == "no vendor image installed" ]]; then
-            echo "NOTE: $summary, so Android camera apps enumerate no device; the webcam still reaches the Ubuntu layer, where the client preview and http://192.168.240.1:7101/ show it." >&2
+            echo "NOTE: $summary, so Android camera apps enumerate no device. $camera_preview_note" >&2
         elif [[ $summary == *"32-bit"* ]]; then
-            echo "NOTE: $summary, which a 64-bit-only guest cannot run, so Android camera apps enumerate no device; the client preview and http://192.168.240.1:7101/ still show the webcam." >&2
+            echo "NOTE: $summary, which a 64-bit-only guest cannot run, so Android camera apps enumerate no device. $camera_preview_note" >&2
         fi
     fi
 }
@@ -287,7 +333,9 @@ PY
 androidbox upgrade -o
 systemctl daemon-reload
 systemctl enable androidbox-container.service androidbox-adb-forward.service androidbox-net-portal.service greetd.service
-if [[ -n $camera_device ]]; then
+if [[ $camera_bridge == 1 ]]; then
     systemctl enable androidbox-camera-bridge.service
+else
+    systemctl disable androidbox-camera-bridge.service
 fi
 echo "Guest provisioned. Reboot this VM; first Android boot may take several minutes."

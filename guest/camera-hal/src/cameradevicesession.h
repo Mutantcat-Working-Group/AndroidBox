@@ -135,11 +135,19 @@ private:
         // One entry per output stream the framework attached a buffer for.
         std::vector<std::pair<int32_t, CachedBuffer>> buffers;
         std::vector<uint8_t> settings;
-        // Set by flush/reconfiguration/queue pressure. The worker is the only
-        // thread that reports results, so it can fail this request in FIFO order
-        // instead of letting an error path overtake an older active frame.
+        // Set by flush/reconfiguration/queue pressure, or when a stream flush
+        // targets every output. The worker is the only thread that reports
+        // results, so it can fail this request in FIFO order instead of letting
+        // an error path overtake an older active frame.
         bool failed = false;
         int32_t errorStreamId = -1;
+        // signalStreamFlush() is narrower than flush(): only these streams lose
+        // their buffers. The rest of a multi-stream request must finish normally.
+        std::vector<int32_t> flushFailedStreams;
+        // Once the worker commits a request to normal frame delivery, a later
+        // signal cannot retroactively discard a buffer that is already being
+        // filled; returning it normally is timely and avoids a duplicate result.
+        bool delivering = false;
     };
 
     // Frame delivery.
@@ -156,6 +164,11 @@ private:
     bool lockBuffer(AHardwareBuffer* buffer, int fence, void** mapped) const;
     void reportBufferError(const PendingRequest& request, int32_t streamId);
     void reportRequestError(const PendingRequest& request, int32_t streamId);
+    // markStreamFlushed() runs with mutex_ held. reportStreamFlush() is
+    // worker-only; forDelivery atomically commits the remaining buffers to
+    // normal delivery so a later signal cannot race the fill.
+    bool markStreamFlushed(PendingRequest& request, const std::vector<int32_t>& streamIds);
+    bool reportStreamFlush(PendingRequest& request, bool forDelivery = false);
 
     // Stream bookkeeping.
     const Stream* findStream(int32_t id) const;

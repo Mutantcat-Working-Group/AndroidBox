@@ -152,11 +152,23 @@ class LatestFrameTests(unittest.TestCase):
         self.assertEqual(host["source"], "host")
         self.assertEqual(host["host_frames"], 1)
         self.assertLess(host["last_host_frame_age_seconds"], 1.0)
+        self.assertEqual(host["written_source"], "none",
+                         "TCP receipt is not proof that ffmpeg accepted the frame")
+        self.assertEqual(host["host_writes"], 0)
+        latest.publish(b"HOST", source="host", written=True)
+        written = latest.status()
+        self.assertEqual(written["written_source"], "host")
+        self.assertEqual(written["host_writes"], 1)
+        self.assertLess(written["last_host_write_age_seconds"], 1.0)
+        self.assertGreater(written["last_host_write_unix_ms"], 0)
         latest.publish(b"PATTERN", source="pattern")
+        latest.publish(b"PATTERN", source="pattern", written=True)
         pattern = latest.status()
         self.assertEqual(pattern["source"], "pattern")
         self.assertEqual(pattern["pattern_frames"], 1)
         self.assertEqual(pattern["host_frames"], 1)
+        self.assertEqual(pattern["written_source"], "pattern")
+        self.assertEqual(pattern["pattern_writes"], 1)
         self.assertIsNotNone(pattern["last_host_frame_age_seconds"])
 
 
@@ -325,6 +337,21 @@ class EncoderTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: b"frame-a" in self.written()))
         self.assertTrue(wait_for(lambda: b"frame-b" in self.written()))
 
+    def test_successful_host_writes_advance_the_delivery_evidence(self):
+        self.frames.offer(b"delivered")
+        self.assertTrue(wait_for(lambda: b"delivered" in self.written()))
+        status = self.latest.status()
+        self.assertEqual(status["written_source"], "host")
+        self.assertEqual(status["host_writes"], 1)
+
+    def test_a_failed_host_write_does_not_advance_the_delivery_evidence(self):
+        self.processes[0].broken = True
+        self.frames.offer(b"not-delivered")
+        self.assertTrue(wait_for(lambda: len(self.processes) >= 2))
+        status = self.latest.status()
+        self.assertEqual(status["written_source"], "none")
+        self.assertEqual(status["host_writes"], 0)
+
     def test_a_encoder_that_died_is_restarted_and_keeps_writing(self):
         self.frames.offer(b"first")
         self.assertTrue(wait_for(lambda: b"first" in self.written()))
@@ -379,6 +406,8 @@ class EncoderFallbackTests(unittest.TestCase):
                 writer.start()
                 self.assertTrue(wait_for(lambda: self.latest.snapshot() == b"PATTERN"))
                 self.assertTrue(wait_for(lambda: b"PATTERN" in self.processes[0].text()))
+                self.assertEqual(self.latest.status()["written_source"], "pattern")
+                self.assertEqual(self.latest.status()["pattern_writes"], 1)
 
     def test_host_frames_silence_the_test_pattern(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -496,6 +525,19 @@ class MainFlowTests(unittest.TestCase):
     def test_a_guest_without_the_loopback_node_is_reported(self):
         with patch.object(bridge, "Path",
                           lambda *args, **kwargs: SimpleNamespace(exists=lambda: False)), \
+                patch.object(sys, "argv", ["camera-bridge.py"]):
+            self.assertEqual(bridge.main(), 1)
+
+    def test_a_camera_listener_failure_is_reported(self):
+        encoder = SimpleNamespace(run=lambda: None, close=lambda: None)
+        with patch.object(bridge, "Path",
+                          lambda *args, **kwargs: SimpleNamespace(exists=lambda: True)), \
+                patch.object(bridge, "capture_test_pattern"), \
+                patch.object(bridge, "STILL_PATTERN",
+                             SimpleNamespace(is_file=lambda: False, read_bytes=lambda: b"")), \
+                patch.object(bridge, "start_preview", MagicMock()), \
+                patch.object(bridge, "Encoder", lambda *a, **k: encoder), \
+                patch.object(bridge, "serve_camera", lambda *a, **k: False), \
                 patch.object(sys, "argv", ["camera-bridge.py"]):
             self.assertEqual(bridge.main(), 1)
 

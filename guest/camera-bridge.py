@@ -70,17 +70,34 @@ class Latest:
         self.last_host_frame = None
         self.host_frames = 0
         self.pattern_frames = 0
+        # Network receipt and encoder delivery are different facts. The report
+        # may only certify webcam E2E after ffmpeg accepted a host frame, not
+        # merely after the socket parser produced one.
+        self.written_source = "none"
+        self.last_host_write = None
+        self.last_host_write_unix_ms = None
+        self.host_writes = 0
+        self.pattern_writes = 0
 
-    def publish(self, data, source="host"):
+    def publish(self, data, source="host", written=False):
         with self.lock:
             self.data = data
             self.source = source
             now = time.monotonic()
-            if source == "host":
-                self.last_host_frame = now
-                self.host_frames += 1
-            elif source == "pattern":
-                self.pattern_frames += 1
+            if not written:
+                if source == "host":
+                    self.last_host_frame = now
+                    self.host_frames += 1
+                elif source == "pattern":
+                    self.pattern_frames += 1
+            else:
+                self.written_source = source
+                if source == "host":
+                    self.last_host_write = now
+                    self.last_host_write_unix_ms = time.time_ns() // 1_000_000
+                    self.host_writes += 1
+                elif source == "pattern":
+                    self.pattern_writes += 1
         self.arrived.set()
 
     def snapshot(self):
@@ -89,13 +106,21 @@ class Latest:
 
     def status(self):
         with self.lock:
-            age = None if self.last_host_frame is None else max(
-                0.0, time.monotonic() - self.last_host_frame)
+            now = time.monotonic()
+            frame_age = None if self.last_host_frame is None else max(
+                0.0, now - self.last_host_frame)
+            write_age = None if self.last_host_write is None else max(
+                0.0, now - self.last_host_write)
             return {
                 "source": self.source,
-                "last_host_frame_age_seconds": age,
+                "written_source": self.written_source,
+                "last_host_frame_age_seconds": frame_age,
+                "last_host_write_age_seconds": write_age,
+                "last_host_write_unix_ms": self.last_host_write_unix_ms,
                 "host_frames": self.host_frames,
+                "host_writes": self.host_writes,
                 "pattern_frames": self.pattern_frames,
+                "pattern_writes": self.pattern_writes,
                 "last_frame_bytes": len(self.data),
             }
 
@@ -250,6 +275,7 @@ class Encoder:
                 last_host_frame = time.monotonic()
                 last_pattern = 0.0
                 if self.write(payload):
+                    self.latest.publish(payload, source="host", written=True)
                     continue
                 self.restart()
                 continue
@@ -263,7 +289,7 @@ class Encoder:
             if pattern and not self.write(pattern):
                 self.restart()
             elif pattern:
-                self.latest.publish(pattern, source="pattern")
+                self.latest.publish(pattern, source="pattern", written=True)
 
     def write(self, payload):
         """Hand one frame to the encoder; False when the encoder is gone."""
@@ -457,10 +483,13 @@ def main():
     writer = Encoder(video, frames, latest)
     threading.Thread(target=writer.run, daemon=True).start()
     try:
-        serve_camera(frames, latest)
+        served = serve_camera(frames, latest)
     finally:
         writer.close()
-    return 0
+    # systemd's Restart=on-failure only reacts to a nonzero exit. A bind failure
+    # must be visible as a failure or a transient port conflict leaves the
+    # bridge down until the next boot.
+    return 0 if served else 1
 
 
 if __name__ == "__main__":

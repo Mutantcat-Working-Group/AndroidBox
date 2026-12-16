@@ -92,10 +92,26 @@ class CameraHalDeployTests(unittest.TestCase):
     def test_provision_points_the_hal_at_the_selected_loopback_node(self):
         script = PROVISION.read_text(encoding="utf-8")
         self.assertEqual(script.count('sed -i "s#/dev/video0#$camera_device#"'), 2,
-                         "both the bridge and the HAL must follow the selected video node")
+                         "the bridge and the HAL must follow the selected video node")
         self.assertIn(
             '"$camera_hal_overlay/etc/init/android.hardware.camera.provider@2.4-external-service.rc"',
             script)
+
+    def test_provision_selects_capture_nodes_and_configures_yu12(self):
+        script = PROVISION.read_text(encoding="utf-8")
+        self.assertIn("select_capture_node()", script)
+        self.assertIn('grep -q "Video Capture"', script)
+        self.assertIn("pixelformat=YU12", script)
+        self.assertIn("camera_bridge=0", script)
+        self.assertIn("if [[ $camera_bridge == 1 ]]; then", script)
+        self.assertIn("systemctl disable androidbox-camera-bridge.service", script)
+        self.assertIn("if [[ -n $camera_device ]]; then\n    install_camera_hal", script)
+        self.assertIn('rm -f "$camera_hal_overlay/bin/hw/', script)
+        self.assertIn("rm -f /etc/modprobe.d/androidbox-video.conf", script,
+                      "a previous loopback configuration must not survive a vivid fallback")
+        self.assertIn("camera_preview_note=", script)
+        self.assertIn("$camera_preview_note", script,
+                      "fallback diagnostics must not claim a webcam preview when the bridge is off")
 
     def test_session_fills_the_buffers_the_framework_attaches(self):
         """The HAL stays off the HAL buffer manager, and that has to be explicit.
@@ -912,8 +928,8 @@ class CameraHalDeployTests(unittest.TestCase):
         worker gives both properties without a second result dispatcher.
         """
         session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
-        self.assertEqual(session.count("callback_->processCaptureResult"), 2,
-                         "only reportRequestError and deliverFrame may return results")
+        self.assertEqual(session.count("callback_->processCaptureResult"), 3,
+                         "only request errors, stream-flush errors and frames may return results")
         for name in ("CameraDeviceSession::processCaptureRequest(",
                      "CameraDeviceSession::flush()",
                      "CameraDeviceSession::configureStreams(",
@@ -942,32 +958,74 @@ class CameraHalDeployTests(unittest.TestCase):
         signal = session.split("CameraDeviceSession::signalStreamFlush(", 1)[1]
         signal = signal.split("\n::ndk::ScopedAStatus ", 1)[0]
         self.assertIn("in_streamIds.empty()", signal)
-        self.assertIn("std::any_of", signal)
-        self.assertIn("std::find(in_streamIds.begin(), in_streamIds.end()", signal)
-        self.assertIn("attached.first) != in_streamIds.end()", signal)
-        self.assertIn("queued.failed = true", signal)
-        self.assertIn("active->failed = true", signal)
+        self.assertIn("markStreamFlushed(queued, in_streamIds)", signal)
+        self.assertIn("markStreamFlushed(*active, in_streamIds)", signal)
         self.assertIn("bool signalled = false", signal)
-        self.assertIn("signalled = true", signal)
+        self.assertIn("signalled = markStreamFlushed", signal)
         self.assertIn("if (signalled)", signal,
                       "an unmatched flush must not cancel an unrelated active request")
         self.assertIn("frameSource_.cancelWait()", signal)
         self.assertIn("requestReady_.notify_all()", signal)
         self.assertNotIn("reportRequestError", signal,
                          "results must still be emitted by the worker in FIFO order")
+        self.assertNotIn("queued.failed = true", signal,
+                         "a partial stream flush must not fail the whole request")
+        self.assertNotIn("active->failed = true", signal,
+                         "a partial stream flush must not fail the whole request")
         self.assertLess(signal.index("in_streamConfigCounter < streamConfigCounter_"),
-                        signal.index("queued.failed = true"),
-                        "a stale signal must not fail requests from a new configuration")
+                        signal.index("markStreamFlushed(queued"),
+                        "a stale signal must not touch requests from a new configuration")
 
-    def test_queued_stream_flush_unblocks_the_active_request(self):
-        """A targeted queued request must not wait behind an unrelated frame wait."""
+    def test_queued_stream_flush_does_not_fail_an_unrelated_active_request(self):
+        """A targeted queued request must not abort the frame already in flight."""
         session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
         signal = session.split("CameraDeviceSession::signalStreamFlush(", 1)[1]
         signal = signal.split("\n::ndk::ScopedAStatus ", 1)[0]
-        self.assertIn("bool activeTargets = false", signal)
-        self.assertIn("if (signalled && !activeRequests_.empty() && !activeTargets)", signal)
-        self.assertIn("activeRequests_.front()->failed = true", signal)
-        self.assertIn("activeRequests_.front()->errorStreamId = -1", signal)
+        self.assertNotIn("activeRequests_.front()->failed = true", signal)
+        worker = session.split("void CameraDeviceSession::workerLoop()", 1)[1]
+        worker = worker.split("\nvoid CameraDeviceSession::deliverFrame", 1)[0]
+        self.assertIn("cancellationGeneration() != cancellationGeneration", worker,
+                      "a flush cancellation must be retried, not mistaken for starvation")
+
+    def test_stream_flush_returns_only_designated_buffers(self):
+        header = (HAL / "src" / "cameradevicesession.h").read_text(encoding="utf-8")
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        self.assertIn("flushFailedStreams", header)
+        self.assertIn("reportStreamFlush", header)
+        body = session.split("bool CameraDeviceSession::reportStreamFlush(", 1)[1]
+        body = body.split("\nvoid CameraDeviceSession::", 1)[0]
+        self.assertIn("reportBufferError", body)
+        self.assertIn("errorBuffer", body)
+        self.assertIn("processCaptureResult", body)
+        worker = session.split("void CameraDeviceSession::workerLoop()", 1)[1]
+        worker = worker.split("\nvoid CameraDeviceSession::deliverFrame", 1)[0]
+        self.assertIn("reportStreamFlush", worker)
+        self.assertLess(worker.index("reportStreamFlush"), worker.index("deliverFrame"),
+                        "targeted buffers must be removed before normal frame delivery")
+
+    def test_stream_flush_fails_a_request_only_when_every_output_is_targeted(self):
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        body = session.split("bool CameraDeviceSession::markStreamFlushed(", 1)[1]
+        body = body.split("\nvoid CameraDeviceSession::", 1)[0]
+        self.assertIn("std::all_of", body)
+        self.assertIn("request.failed = true", body)
+        self.assertIn("flushFailedStreams", body)
+
+    def test_stream_flush_cannot_race_normal_delivery(self):
+        header = (HAL / "src" / "cameradevicesession.h").read_text(encoding="utf-8")
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        self.assertIn("bool delivering = false", header)
+        mark = session.split("bool CameraDeviceSession::markStreamFlushed(", 1)[1]
+        mark = mark.split("\nvoid CameraDeviceSession::", 1)[0]
+        self.assertIn("if (request.delivering)", mark)
+        report = session.split("bool CameraDeviceSession::reportStreamFlush(", 1)[1]
+        report = report.split("\nvoid CameraDeviceSession::", 1)[0]
+        self.assertIn("bool forDelivery", report)
+        self.assertIn("request.delivering = true", report)
+        worker = session.split("void CameraDeviceSession::workerLoop()", 1)[1]
+        worker = worker.split("\nvoid CameraDeviceSession::deliverFrame", 1)[0]
+        self.assertIn("reportStreamFlush(*request, true)", worker)
+        self.assertIn("reportStreamFlush(*queued, true)", worker)
 
     def test_empty_settings_repeat_the_previous_request(self):
         """CaptureRequest.aidl defines an empty settings blob as 'same as last'."""

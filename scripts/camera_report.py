@@ -69,7 +69,7 @@ PROBES = (
                            "cat /sys/module/v4l2loopback/version 2>/dev/null"],
      None),
     ("Provider and camera service log",
-     ["logcat", "-d", "-v", "time", "-s", "CameraHal:V", "androidbox-camera:V",
+     ["logcat", "-d", "-v", "epoch", "-s", "CameraHal:V", "androidbox-camera:V",
       "Camera3-Device:V", "CameraService:W", "-t", "400"],
      None),
 )
@@ -123,16 +123,22 @@ def probe_preview(port: int | None) -> str:
         return f"  (the preview status probe failed: {error})"
     if not isinstance(status, dict):
         return "  (the preview status probe returned invalid JSON)"
-    age = status.get("last_host_frame_age_seconds")
-    try:
-        age_text = "unknown" if age is None else f"{float(age):.3f}"
-    except (TypeError, ValueError):
-        age_text = "unknown"
+    def age_text(value):
+        try:
+            return "unknown" if value is None else f"{float(value):.3f}"
+        except (TypeError, ValueError):
+            return "unknown"
+
     return "\n".join((
         f"  source: {status.get('source', 'unknown')}",
-        f"  last host frame age seconds: {age_text}",
+        f"  written source: {status.get('written_source', 'unknown')}",
+        f"  last host frame age seconds: {age_text(status.get('last_host_frame_age_seconds'))}",
+        f"  last host write age seconds: {age_text(status.get('last_host_write_age_seconds'))}",
+        f"  last host write unix ms: {status.get('last_host_write_unix_ms') or 'unknown'}",
         f"  host frames: {status.get('host_frames', 0)}",
+        f"  host writes: {status.get('host_writes', 0)}",
         f"  pattern frames: {status.get('pattern_frames', 0)}",
+        f"  pattern writes: {status.get('pattern_writes', 0)}",
         f"  last frame bytes: {status.get('last_frame_bytes', 0)}",
     ))
 
@@ -205,12 +211,30 @@ def verdict(report: str) -> list[str]:
     devices = section(report, "Camera devices Android knows about")
     log = section(report, "Provider and camera service log")
     bridge = section(report, "Host camera bridge status")
-    source_match = re.search(r"^\s*source:\s*(\S+)", bridge, re.MULTILINE)
+    source_match = re.search(r"^\s*written source:\s*(\S+)", bridge, re.MULTILINE)
     age_match = re.search(
-        r"^\s*last host frame age seconds:\s*([0-9]+(?:\.[0-9]+)?)", bridge, re.MULTILINE)
+        r"^\s*last host write age seconds:\s*([0-9]+(?:\.[0-9]+)?)", bridge, re.MULTILINE)
+    write_ms_match = re.search(r"^\s*last host write unix ms:\s*(\d+)", bridge, re.MULTILINE)
     bridge_source = source_match.group(1) if source_match else "unknown"
     recent_host = (bridge_source == "host" and age_match is not None
-                   and float(age_match.group(1)) <= 5.0)
+                   and float(age_match.group(1)) <= 5.0 and write_ms_match is not None)
+    host_write_seconds = (float(write_ms_match.group(1)) / 1000.0
+                          if write_ms_match is not None else None)
+
+    def has_result_after_host_write(predicate):
+        if host_write_seconds is None:
+            return False
+        for line in log.splitlines():
+            timestamp = re.match(r"^\s*(\d+\.\d+)\s", line)
+            if timestamp and float(timestamp.group(1)) + 0.001 >= host_write_seconds \
+                    and predicate(line):
+                return True
+        return False
+
+    recent_returned = recent_host and has_result_after_host_write(
+        lambda line: "returned " in line and "buffers" in line and "returned 0 buffers" not in line)
+    recent_frame = recent_host and has_result_after_host_write(
+        lambda line: "got a" in line and "frame" in line)
 
     # The installed provider is one specific file; looking for the word "camera"
     # matches the probe's own "(nothing matching)" and would hide the case.
@@ -239,18 +263,18 @@ def verdict(report: str) -> list[str]:
         return ["the provider refused a stream configuration: the app asked for a format or size "
                 "it does not advertise, and the log line names which."]
     if "returned " in log and "buffers" in log and "returned 0 buffers" not in log:
-        if recent_host:
-            return ["host frames reached the provider and were returned to CameraService; a "
-                    "visible preview in the camera app completes the end-to-end check."]
+        if recent_returned:
+            return ["recent host writes reached the provider and were returned to CameraService; "
+                    "a visible preview in the camera app completes the end-to-end check."]
         if bridge_source == "pattern":
             return ["the provider returned buffers, but the bridge reports the test pattern only; "
                     "this proves the HAL path, not webcam end-to-end delivery."]
         return ["the provider returned buffers to CameraService, but host source not established "
                 "by this report; check the bridge status or pass --preview-port."]
     if "got a" in log and "frame" in log:
-        if recent_host:
-            return ["host frames reached the provider; a visible preview in the camera app "
-                    "completes the end-to-end check."]
+        if recent_frame:
+            return ["recent host writes reached the provider; a visible preview in the camera "
+                    "app completes the end-to-end check."]
         if bridge_source == "pattern":
             return ["the provider saw frames, but the bridge reports the test pattern only; this "
                     "proves the HAL path, not webcam end-to-end delivery."]

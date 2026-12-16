@@ -757,41 +757,15 @@ bool CameraDeviceSession::isClosed() {
         return ::ndk::ScopedAStatus::ok();
     }
     // CameraService waits for these buffers before it sends configureStreams().
-    // Mark every request that owns one for failure and wake the worker; it will
-    // return the buffers as ERROR in FIFO order. Reporting here would overtake an
-    // older active result, and simply waiting for configureStreams() would leave
-    // the framework waiting for buffers that have not been sent yet.
-    const auto targetsFlushedStream = [&in_streamIds](const PendingRequest& request) {
-        return std::any_of(request.buffers.begin(), request.buffers.end(),
-                           [&in_streamIds](const auto& attached) {
-                               return std::find(in_streamIds.begin(), in_streamIds.end(),
-                                                attached.first) != in_streamIds.end();
-                           });
-    };
+    // Record only the designated streams and wake the worker. A multi-stream
+    // request must keep its other outputs alive; reporting here would also
+    // overtake an older active result and violate the callback's FIFO contract.
     bool signalled = false;
     for (auto& queued : pending_) {
-        if (targetsFlushedStream(queued)) {
-            queued.failed = true;
-            queued.errorStreamId = -1;
-            signalled = true;
-        }
+        signalled = markStreamFlushed(queued, in_streamIds) || signalled;
     }
-    bool activeTargets = false;
     for (const auto& active : activeRequests_) {
-        if (targetsFlushedStream(*active)) {
-            active->failed = true;
-            active->errorStreamId = -1;
-            activeTargets = true;
-            signalled = true;
-        }
-    }
-    // If the targeted request is queued behind an unrelated active frame wait,
-    // fail that active request too. Otherwise cancelling its wait would look like
-    // starvation and fail the entire backlog instead of just reaching the
-    // designated stream promptly.
-    if (signalled && !activeRequests_.empty() && !activeTargets) {
-        activeRequests_.front()->failed = true;
-        activeRequests_.front()->errorStreamId = -1;
+        signalled = markStreamFlushed(*active, in_streamIds) || signalled;
     }
     if (signalled) {
         frameSource_.cancelWait();
@@ -1152,6 +1126,41 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
     return ok;
 }
 
+bool CameraDeviceSession::markStreamFlushed(PendingRequest& request,
+                                            const std::vector<int32_t>& streamIds) {
+    if (request.delivering) {
+        return false;
+    }
+    bool matched = false;
+    for (int32_t streamId : streamIds) {
+        const bool attached = std::any_of(
+                request.buffers.begin(), request.buffers.end(),
+                [streamId](const auto& buffer) { return buffer.first == streamId; });
+        if (!attached) {
+            continue;
+        }
+        matched = true;
+        if (std::find(request.flushFailedStreams.begin(), request.flushFailedStreams.end(),
+                      streamId) == request.flushFailedStreams.end()) {
+            request.flushFailedStreams.push_back(streamId);
+        }
+    }
+    if (!matched) {
+        return false;
+    }
+    const bool allTargeted = std::all_of(
+            request.buffers.begin(), request.buffers.end(), [&request](const auto& buffer) {
+                return std::find(request.flushFailedStreams.begin(),
+                                 request.flushFailedStreams.end(), buffer.first) !=
+                       request.flushFailedStreams.end();
+            });
+    if (allTargeted) {
+        request.failed = true;
+        request.errorStreamId = -1;
+    }
+    return true;
+}
+
 void CameraDeviceSession::reportBufferError(const PendingRequest& request, int32_t streamId) {
     if (callback_ == nullptr) {
         return;
@@ -1206,6 +1215,55 @@ void CameraDeviceSession::reportRequestError(const PendingRequest& request, int3
     }
 }
 
+bool CameraDeviceSession::reportStreamFlush(PendingRequest& request, bool forDelivery) {
+    std::vector<std::pair<int32_t, CachedBuffer>> flushed;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (forDelivery) {
+            request.delivering = true;
+        }
+        if (request.flushFailedStreams.empty()) {
+            return false;
+        }
+        std::vector<std::pair<int32_t, CachedBuffer>> remaining;
+        for (auto& attached : request.buffers) {
+            if (std::find(request.flushFailedStreams.begin(), request.flushFailedStreams.end(),
+                          attached.first) != request.flushFailedStreams.end()) {
+                flushed.push_back(std::move(attached));
+            } else {
+                remaining.push_back(std::move(attached));
+            }
+        }
+        request.buffers = std::move(remaining);
+        request.flushFailedStreams.clear();
+    }
+    if (flushed.empty() || callback_ == nullptr) {
+        return !flushed.empty();
+    }
+
+    // ERROR_BUFFER tells the framework that this stream's buffer was discarded
+    // by signalStreamFlush without failing the request's other outputs.
+    for (const auto& attached : flushed) {
+        reportBufferError(request, attached.first);
+    }
+    ::aidl::android::hardware::camera::device::CaptureResult result;
+    result.frameNumber = request.frameNumber;
+    result.partialResult = 0;
+    result.inputBuffer.streamId = -1;
+    for (const auto& attached : flushed) {
+        result.outputBuffers.push_back(errorBuffer(attached.first, attached.second));
+    }
+    std::vector<::aidl::android::hardware::camera::device::CaptureResult> results;
+    results.push_back(std::move(result));
+    const auto returned = callback_->processCaptureResult(results);
+    if (!returned.isOk()) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                            "returning stream-flushed buffers failed: %s",
+                            returned.getDescription().c_str());
+    }
+    return true;
+}
+
 void CameraDeviceSession::finishActive(const std::shared_ptr<PendingRequest>& request) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto found = std::find(activeRequests_.begin(), activeRequests_.end(), request);
@@ -1244,32 +1302,19 @@ void CameraDeviceSession::workerLoop() {
             continue;
         }
 
-        // Capture the cancellation generation before inspecting request state.
-        // If flush() lands between that check and waitForFrame(), the generation
-        // mismatch makes the wait return immediately instead of losing the wakeup
-        // and sleeping for a full second.
-        const uint64_t cancellationGeneration = frameSource_.cancellationGeneration();
-        bool failed = false;
-        int32_t errorStreamId = -1;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            failed = request->failed;
-            errorStreamId = request->errorStreamId;
-        }
-        if (failed) {
-            reportRequestError(*request, errorStreamId);
-            finishActive(request);
-            continue;
-        }
-
         FrameSource::Frame frame;
         const int frameTimeoutMs = startupFrameWaitDone_ ? kSteadyStateFrameTimeoutMs
                                                         : kInitialFrameTimeoutMs;
         startupFrameWaitDone_ = true;
-        if (!frameSource_.waitForFrame(frame, frameTimeoutMs, cancellationGeneration)) {
-            // A stream flush or close may have cancelled this wait deliberately.
-            // Return only the requests it marked; treating that cancellation as
-            // starvation would also fail unrelated streams in the backlog.
+        bool completedWithoutFrame = false;
+        while (true) {
+            // Capture the cancellation generation before inspecting request state.
+            // If flush() lands between that check and waitForFrame(), the generation
+            // mismatch makes the wait return immediately instead of losing the wakeup
+            // and sleeping for a full second.
+            const uint64_t cancellationGeneration = frameSource_.cancellationGeneration();
+            bool failed = false;
+            int32_t errorStreamId = -1;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 failed = request->failed;
@@ -1277,35 +1322,79 @@ void CameraDeviceSession::workerLoop() {
             }
             if (failed) {
                 reportRequestError(*request, errorStreamId);
-                finishActive(request);
-                continue;
+                completedWithoutFrame = true;
+                break;
             }
-            // Nothing arrived from the host. Fail this request and mark the
-            // backlog so the worker drains it without one timeout per frame.
+
+            // A request may have been marked while it was still pending. Return
+            // those designated buffers before waiting for a frame for the rest.
+            const bool flushedBeforeWait = reportStreamFlush(*request);
+            if (flushedBeforeWait && request->buffers.empty()) {
+                completedWithoutFrame = true;
+                break;
+            }
+
+            if (!frameSource_.waitForFrame(frame, frameTimeoutMs, cancellationGeneration)) {
+                // A stream flush or close may have cancelled this wait deliberately.
+                // Return only what it marked; treating every cancellation as
+                // starvation would also fail unrelated streams in the backlog.
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    failed = request->failed;
+                    errorStreamId = request->errorStreamId;
+                }
+                if (failed) {
+                    reportRequestError(*request, errorStreamId);
+                    completedWithoutFrame = true;
+                    break;
+                }
+                const bool flushed = reportStreamFlush(*request);
+                if (flushed && request->buffers.empty()) {
+                    completedWithoutFrame = true;
+                    break;
+                }
+                if (frameSource_.cancellationGeneration() != cancellationGeneration) {
+                    // signalStreamFlush() cancelled the wait. An unrelated active
+                    // request must keep waiting normally rather than be failed.
+                    continue;
+                }
+                // Nothing arrived from the host. Fail this request and mark the
+                // backlog so the worker drains it without one timeout per frame.
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    request->failed = true;
+                    request->errorStreamId = -1;
+                    for (auto& queued : pending_) {
+                        queued.failed = true;
+                        queued.errorStreamId = -1;
+                    }
+                }
+                __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                                    "no frame arrived from %s; failing request %d and its backlog",
+                                    videoDevice_.c_str(), request->frameNumber);
+                reportRequestError(*request, -1);
+                completedWithoutFrame = true;
+                break;
+            }
+
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                request->failed = true;
-                request->errorStreamId = -1;
-                for (auto& queued : pending_) {
-                    queued.failed = true;
-                    queued.errorStreamId = -1;
-                }
+                failed = request->failed;
+                errorStreamId = request->errorStreamId;
             }
-            __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                                "no frame arrived from %s; failing request %d and its backlog",
-                                videoDevice_.c_str(), request->frameNumber);
-            reportRequestError(*request, -1);
-            finishActive(request);
-            continue;
+            if (failed) {
+                reportRequestError(*request, errorStreamId);
+                completedWithoutFrame = true;
+                break;
+            }
+            const bool flushed = reportStreamFlush(*request, true);
+            if (flushed && request->buffers.empty()) {
+                completedWithoutFrame = true;
+                break;
+            }
+            break;
         }
-
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            failed = request->failed;
-            errorStreamId = request->errorStreamId;
-        }
-        if (failed) {
-            reportRequestError(*request, errorStreamId);
+        if (completedWithoutFrame) {
             finishActive(request);
             continue;
         }
@@ -1326,6 +1415,8 @@ void CameraDeviceSession::workerLoop() {
             }
         }
         for (const auto& queued : batch) {
+            bool failed = false;
+            int32_t errorStreamId = -1;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 failed = queued->failed;
@@ -1334,7 +1425,10 @@ void CameraDeviceSession::workerLoop() {
             if (failed) {
                 reportRequestError(*queued, errorStreamId);
             } else {
-                deliverFrame(frame, *queued);
+                const bool flushed = reportStreamFlush(*queued, true);
+                if (!(flushed && queued->buffers.empty())) {
+                    deliverFrame(frame, *queued);
+                }
             }
         }
         for (const auto& queued : batch) {

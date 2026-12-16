@@ -185,12 +185,19 @@ class CameraReportTests(unittest.TestCase):
 
     def test_the_preview_status_probe_formats_the_bridge_source(self):
         report = load()
-        response = io.BytesIO(b'{"source":"pattern","last_host_frame_age_seconds":null,'
-                              b'"host_frames":0,"pattern_frames":12,"last_frame_bytes":1234}')
+        response = io.BytesIO(b'{"source":"pattern","written_source":"pattern",'
+                              b'"last_host_frame_age_seconds":null,'
+                              b'"last_host_write_age_seconds":null,'
+                              b'"last_host_write_unix_ms":null,'
+                              b'"host_frames":0,"host_writes":0,'
+                              b'"pattern_frames":12,"pattern_writes":12,"last_frame_bytes":1234}')
         with patch.object(report.urllib.request, "urlopen", return_value=response):
             text = report.probe_preview(7101)
         self.assertIn("source: pattern", text)
+        self.assertIn("written source: pattern", text)
+        self.assertIn("last host write unix ms: unknown", text)
         self.assertIn("host frames: 0", text)
+        self.assertIn("host writes: 0", text)
         self.assertIn("pattern frames: 12", text)
 
     def test_the_report_includes_the_host_bridge_status(self):
@@ -205,21 +212,36 @@ class CameraReportTests(unittest.TestCase):
     def test_the_conclusion_separates_host_frames_from_the_test_pattern(self):
         report = load()
 
-        def text(bridge):
+        def text(bridge, log="1700000000.500 123 456 D CameraHal: request 7 returned 2 buffers"):
             return ("AndroidBox camera report\n"
                     "\n== Camera devices Android knows about ==\n  Number of camera devices: 1\n"
                     "\n== Camera provider installed in /vendor ==\n  camera.provider\n"
                     "\n== Camera provider binder service ==\n  camera.provider\n"
                     "\n== Provider and camera service log ==\n"
-                    "  CameraHal: request 7 returned 2 buffers\n"
+                    f"  {log}\n"
                     f"\n== Host camera bridge status ==\n  {bridge}\n")
 
-        self.assertIn("host frames",
-                      " ".join(report.verdict(text("source: host\n  last host frame age seconds: 0.2"))))
+        self.assertIn("host writes",
+                      " ".join(report.verdict(text(
+                          "source: host\n  written source: host\n"
+                          "  last host write age seconds: 0.2\n"
+                          "  last host write unix ms: 1700000000000"))))
         self.assertIn("test pattern",
-                      " ".join(report.verdict(text("source: pattern\n  host frames: 0"))))
+                      " ".join(report.verdict(text(
+                          "source: pattern\n  written source: pattern\n  host writes: 0"))))
         self.assertIn("host source not established",
                       " ".join(report.verdict(text("preview port not found"))))
+        self.assertIn("host source not established",
+                      " ".join(report.verdict(text(
+                          "source: host\n  last host frame age seconds: 0.2"))),
+                      "network receipt alone must not certify encoder delivery")
+        self.assertIn("host source not established",
+                      " ".join(report.verdict(text(
+                          "source: host\n  written source: host\n"
+                          "  last host write age seconds: 0.2\n"
+                          "  last host write unix ms: 1700000000000",
+                          log="1699999999.500 123 456 D CameraHal: request 6 returned 2 buffers"))),
+                      "a provider result from before the host write is not E2E evidence")
 
     def test_the_saved_report_includes_the_conclusion(self):
         report = load()
