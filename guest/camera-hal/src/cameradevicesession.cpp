@@ -1219,6 +1219,9 @@ bool CameraDeviceSession::reportStreamFlush(PendingRequest& request, bool forDel
     std::vector<std::pair<int32_t, CachedBuffer>> flushed;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (request.failed) {
+            return false;
+        }
         if (forDelivery) {
             request.delivering = true;
         }
@@ -1388,6 +1391,16 @@ void CameraDeviceSession::workerLoop() {
                 break;
             }
             const bool flushed = reportStreamFlush(*request, true);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                failed = request->failed;
+                errorStreamId = request->errorStreamId;
+            }
+            if (failed) {
+                reportRequestError(*request, errorStreamId);
+                completedWithoutFrame = true;
+                break;
+            }
             if (flushed && request->buffers.empty()) {
                 completedWithoutFrame = true;
                 break;
@@ -1426,7 +1439,14 @@ void CameraDeviceSession::workerLoop() {
                 reportRequestError(*queued, errorStreamId);
             } else {
                 const bool flushed = reportStreamFlush(*queued, true);
-                if (!(flushed && queued->buffers.empty())) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    failed = queued->failed;
+                    errorStreamId = queued->errorStreamId;
+                }
+                if (failed) {
+                    reportRequestError(*queued, errorStreamId);
+                } else if (!(flushed && queued->buffers.empty())) {
                     deliverFrame(frame, *queued);
                 }
             }

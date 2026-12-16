@@ -1021,11 +1021,21 @@ class CameraHalDeployTests(unittest.TestCase):
         report = session.split("bool CameraDeviceSession::reportStreamFlush(", 1)[1]
         report = report.split("\nvoid CameraDeviceSession::", 1)[0]
         self.assertIn("bool forDelivery", report)
+        self.assertIn("if (request.failed)", report)
+        self.assertLess(report.index("if (request.failed)"),
+                        report.index("request.delivering = true"),
+                        "an all-output flush that raced the check must use ERROR_REQUEST")
         self.assertIn("request.delivering = true", report)
         worker = session.split("void CameraDeviceSession::workerLoop()", 1)[1]
         worker = worker.split("\nvoid CameraDeviceSession::deliverFrame", 1)[0]
         self.assertIn("reportStreamFlush(*request, true)", worker)
         self.assertIn("reportStreamFlush(*queued, true)", worker)
+        active = worker.split("reportStreamFlush(*request, true)", 1)[1].split("break;", 1)[0]
+        self.assertIn("failed = request->failed", active,
+                      "the worker must recheck failure after claiming delivery")
+        batch = worker.split("reportStreamFlush(*queued, true)", 1)[1].split("deliverFrame", 1)[0]
+        self.assertIn("failed = queued->failed", batch,
+                      "a queued all-output flush must not become a silent buffer-only result")
 
     def test_empty_settings_repeat_the_previous_request(self):
         """CaptureRequest.aidl defines an empty settings blob as 'same as last'."""

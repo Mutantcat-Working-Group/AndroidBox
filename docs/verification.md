@@ -1823,15 +1823,17 @@ and delivers their normal metadata and frame result. A whole-request
 `ERROR_REQUEST` is reserved for flush/close/queue pressure or a signal that
 targets every output. The worker also retries a cancelled wait instead of
 mistaking a stream flush for frame starvation, and atomically commits a
-request to normal delivery so a late signal cannot race the buffer fill.
+request to normal delivery so a late signal cannot race the buffer fill, and
+rechecks whole-request failure after that claim so an all-output flush cannot
+become a silent buffer-only result.
 
 Verification for this round:
 
 - Full unittest suite: 593 tests, OK (one skipped).
 - Camera/bridge/report/HAL/packaging suites: 163 tests, OK.
 - NDK r26c HAL build: exit 0, no reported warnings; selected revision
-  `26.2.11394342`. The final binary is ELF64 AArch64, 792,952 bytes, SHA-256
-  `3f1f91623b0504c3bac9b943ec7014fbe60864decb0b814b1b390374d89b4106`.
+  `26.2.11394342`. The final binary is ELF64 AArch64, 793,144 bytes, SHA-256
+  `6135078322a99774476a34adc2b59f519f9f2e46c878afdb69bd4fcab84df848`.
 - Ruff, Python compilation, `bash -n`, and `git diff --check`: clean.
 
 No guest was booted. End-to-end acceptance still requires `dumpsys media.camera`
