@@ -1502,3 +1502,22 @@ contract rather than memory: external cameras must be announced through the
 status-change callback **and must not be listed** - only BACK and FRONT cameras
 belong in that list. The implementation was already right; a test now pins the
 rule and reads the contract to say so.
+
+## A Second Open Stole The Camera, And Targetless Requests Invented Buffers (2026-12-16)
+
+Two more contract mismatches came out of reading the device/session AIDL rather
+than guessing at what the framework would tolerate.
+
+`CameraDevice::open()` closed the previous session when the camera was already
+open. The contract says `CAMERA_IN_USE`; closing the live session instead takes
+the camera away from an application that is still using it, which is exactly what
+the framework's resource arbitration exists to prevent. A second open now fails
+without touching the first session, and the weak session handle still allows a
+new open once the old session is gone.
+
+`processCaptureRequest()` turned a request with no output targets into one buffer
+per configured stream, with empty handles. Applications legitimately submit such
+requests to run 3A before a capture; the result was an `ERROR_BUFFER` for every
+stream, for buffers the framework had never submitted. Targetless requests now go
+through the normal shutter-and-metadata path with no output buffers. Both were
+checked against mutations that restore the old behavior.

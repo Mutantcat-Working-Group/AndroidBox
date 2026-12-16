@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <android/log.h>
+#include <aidl/android/hardware/camera/common/Status.h>
 #include <linux/videodev2.h>
 
 #include "cameradevicesession.h"
@@ -113,12 +114,16 @@ CameraDevice::CameraDevice(std::string videoDevice) : videoDevice_(std::move(vid
         std::shared_ptr<::aidl::android::hardware::camera::device::ICameraDeviceSession>*
                 _aidl_return) {
     std::lock_guard<std::mutex> lock(sessionMutex_);
-    // Only one session may own the loopback device at a time. A second open
-    // without a close in between (the framework retries, an app restarts) would
-    // otherwise leave two frame sources streaming the same node.
-    if (auto previous = session_.lock()) {
-        __android_log_print(ANDROID_LOG_INFO, kLogTag, "closing the previous session");
-        previous->close();
+    // Only one session may own the loopback device at a time. The AIDL contract
+    // is CAMERA_IN_USE for a second open, not "take the camera away": silently
+    // closing the first session kills the preview of an application that is
+    // still using the camera, which is the one thing the framework's resource
+    // arbitration is there to prevent.
+    if (session_.lock()) {
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "the camera is already open");
+        _aidl_return->reset();
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                static_cast<int32_t>(aidl::android::hardware::camera::common::Status::CAMERA_IN_USE));
     }
     session_.reset();
     auto session = ::ndk::SharedRefBase::make<CameraDeviceSession>(videoDevice_, sensorWidth_,

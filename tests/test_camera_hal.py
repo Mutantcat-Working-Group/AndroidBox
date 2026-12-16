@@ -429,6 +429,37 @@ class CameraHalDeployTests(unittest.TestCase):
                       "the previous configuration's queue has to be taken, not left behind")
         self.assertIn("reportRequestError(request, -1)", configure)
 
+    def test_a_request_without_targets_gets_a_result_not_fake_buffer_errors(self):
+        """A targetless request runs 3A; it does not ask for any stream's buffer.
+
+        Inventing a buffer for every configured stream reports ERROR_BUFFER for
+        buffers the framework never submitted, which breaks the precapture
+        sequence applications run before taking a picture. The request still gets
+        a shutter and a metadata result; it simply has no output buffers.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        process = session.split("CameraDeviceSession::processCaptureRequest(", 1)[1]
+        process = process.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertNotIn("pending.buffers.emplace_back(stream.id", process)
+        deliver = session.split("void CameraDeviceSession::deliverFrame(", 1)[1]
+        self.assertIn("metadata.build()", deliver)
+        self.assertIn("callback_->processCaptureResult(results)", deliver)
+
+    def test_a_second_open_does_not_steal_the_camera(self):
+        """The AIDL contract answers a second open with CAMERA_IN_USE.
+
+        Closing the first session instead would kill the preview of an
+        application that is still using the camera, which is precisely what the
+        framework's resource arbitration is supposed to prevent.
+        """
+        device = (HAL / "src" / "cameradevice.cpp").read_text(encoding="utf-8")
+        opened = device.split("CameraDevice::open(", 1)[1]
+        opened = opened.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("session_.lock()", opened)
+        self.assertIn("Status::CAMERA_IN_USE", opened)
+        self.assertNotIn("previous->close()", opened,
+                         "a second open must not close the session that owns the camera")
+
     def test_an_external_camera_is_announced_not_listed(self):
         """The AIDL contract reserves getCameraIdList() for internal cameras.
 

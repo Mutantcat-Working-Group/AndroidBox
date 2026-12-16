@@ -505,15 +505,11 @@ bool CameraDeviceSession::streamIsSupported(
                 // takes its own copy of the descriptors before queueing it.
                 pending.buffers.emplace_back(buffer.streamId, cacheFrom(buffer));
             }
-            // The framework attaches the buffers of every output stream to the
-            // request; a request without any is a framework bug, and answering
-            // it as failed is the only way to keep its frame number from
-            // staying in flight forever.
-            if (pending.buffers.empty()) {
-                for (const auto& stream : streams_) {
-                    pending.buffers.emplace_back(stream.id, CachedBuffer());
-                }
-            }
+            // A request may legitimately have no output targets - camera
+            // applications use them to run 3A before a capture. Such a request
+            // still gets a shutter and a metadata result; inventing a buffer for
+            // every configured stream would report errors for buffers the
+            // framework never submitted.
             pending_.push_back(std::move(pending));
             while (pending_.size() > kMaxPendingRequests) {
                 // The loopback device cannot keep up. Dropping a request
