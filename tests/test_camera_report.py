@@ -15,6 +15,7 @@ import importlib.util
 import io
 import os
 import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,36 +32,43 @@ def load():
     return module
 
 
+def write_stub_adb(directory, devices=("emulator-5555\tdevice",), dumpsys_lines=(), fail=False):
+    """Create an executable adb stand-in on POSIX and Windows alike."""
+    listing = ["List of devices attached", *devices]
+    body = (
+        "import sys\n"
+        "args = sys.argv[1:]\n"
+        f"listing = {listing!r}\n"
+        f"dumpsys_lines = {tuple(dumpsys_lines)!r}\n"
+        f"fail = {fail!r}\n"
+        "if args and args[0] == 'devices':\n"
+        "    print('\\n'.join(listing))\n"
+        "elif fail:\n"
+        "    print('device offline', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "elif 'dumpsys' in args:\n"
+        "    if dumpsys_lines:\n"
+        "        print('\\n'.join(dumpsys_lines))\n"
+        "sys.exit(0)\n"
+    )
+    if os.name == "nt":
+        script = Path(directory) / "adb_stub.py"
+        script.write_text(body, encoding="utf-8")
+        path = Path(directory) / "adb.cmd"
+        path.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n',
+                        encoding="utf-8")
+    else:
+        path = Path(directory) / "adb"
+        path.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
 class StubAdb:
     """An adb that answers the device list and fails or empties everything else."""
 
-    def __init__(self, directory, devices=("emulator-5555\tdevice",), extra=""):
-        self.path = Path(directory) / "adb"
-        listing = " ".join(f"'{line}'" for line in ("List of devices attached", *devices))
-        self.path.write_text(
-            "#!/bin/sh\n"
-            f"printf '%s\\n' {listing}\n"
-            "case \"$*\" in\n"
-            "  devices*) exit 0;;\n"
-            "esac\n"
-            "case \"$*\" in\n"
-            f"{extra}"
-            "esac\n"
-            "exit 0\n",
-            encoding="utf-8",
-        )
-        # The device list is answered above; every other probe lands here and
-        # prints nothing, which is what an empty guest produces.
-        if not extra:
-            self.path.write_text(
-                "#!/bin/sh\n"
-                f"case \"$*\" in\n"
-                f"  devices*) printf '%s\\n' {listing};;\n"
-                "esac\n"
-                "exit 0\n",
-                encoding="utf-8",
-            )
-        self.path.chmod(self.path.stat().st_mode | stat.S_IEXEC)
+    def __init__(self, directory, devices=("emulator-5555\tdevice",)):
+        self.path = write_stub_adb(directory, devices=devices)
 
 
 class CameraReportTests(unittest.TestCase):
@@ -100,16 +108,9 @@ class CameraReportTests(unittest.TestCase):
         report = load()
         with tempfile.TemporaryDirectory() as directory:
             # A stub that prints the two lines a real dumpsys prints among many.
-            adb = Path(directory) / "adb"
-            adb.write_text(
-                "#!/bin/sh\n"
-                "case \"$*\" in\n"
-                "  devices*) printf '%s\\n' 'List of devices attached' 'emulator-5555\tdevice';;\n"
-                "  *dumpsys*) printf '%s\\n' 'noise line' 'Number of camera devices: 1' "
-                "'more noise';;\n"
-                "esac\n"
-                "exit 0\n", encoding="utf-8")
-            adb.chmod(adb.stat().st_mode | stat.S_IEXEC)
+            adb = write_stub_adb(
+                directory,
+                dumpsys_lines=("noise line", "Number of camera devices: 1", "more noise"))
             text = report.build_report(str(adb), None)
         self.assertIn("Number of camera devices: 1", text.split("== Camera provider")[0])
         self.assertIn("nothing matching", text)
@@ -125,16 +126,10 @@ class CameraReportTests(unittest.TestCase):
     def test_the_device_listing_keeps_stream_activity_evidence(self):
         report = load()
         with tempfile.TemporaryDirectory() as directory:
-            adb = Path(directory) / "adb"
-            adb.write_text(
-                "#!/bin/sh\n"
-                "case \"$*\" in\n"
-                "  devices*) printf '%s\\n' 'List of devices attached' 'emulator-5555\tdevice';;\n"
-                "  *dumpsys*) printf '%s\\n' 'noise line' 'Number of camera devices: 1' "
-                "'stream 0 configured' 'request 7 completed';;\n"
-                "esac\n"
-                "exit 0\n", encoding="utf-8")
-            adb.chmod(adb.stat().st_mode | stat.S_IEXEC)
+            adb = write_stub_adb(
+                directory,
+                dumpsys_lines=("noise line", "Number of camera devices: 1",
+                               "stream 0 configured", "request 7 completed"))
             text = report.build_report(str(adb), None)
         self.assertIn("stream 0 configured", text)
         self.assertIn("request 7 completed", text)
@@ -173,14 +168,7 @@ class CameraReportTests(unittest.TestCase):
     def test_all_probe_failures_are_not_reported_as_a_missing_hal(self):
         report = load()
         with tempfile.TemporaryDirectory() as directory:
-            adb = Path(directory) / "adb"
-            adb.write_text(
-                "#!/bin/sh\n"
-                "case \"$*\" in\n"
-                "  devices*) printf '%s\\n' 'List of devices attached';;\n"
-                "  *) echo 'device offline' >&2; exit 1;;\n"
-                "esac\n", encoding="utf-8")
-            adb.chmod(adb.stat().st_mode | stat.S_IEXEC)
+            adb = write_stub_adb(directory, devices=(), fail=True)
             text = report.build_report(str(adb), None)
         conclusion = " ".join(report.verdict(text))
         self.assertIn("could not reach", conclusion)

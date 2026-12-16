@@ -1787,6 +1787,11 @@ Verification for this round:
   aarch64 desktop builds passed; its aarch64 log selected NDK revision
   `26.2.11394342` and its frozen verification included the camera HAL. The macOS
   arm64 job was again cancelled before acquiring a runner.
+- Follow-up CI run `49733637898` exposed two host-portability defects in the
+  portable Windows tests: MinGW does not declare the non-standard `M_PI`, and
+  shell-script adb stubs are not executable there. The encoder now uses a local
+  `constexpr` pi value, and the report tests use a Python stub with a `.cmd`
+  launcher on Windows.
 
 No guest was booted. End-to-end acceptance still requires `dumpsys media.camera`
 enumeration, a recent host-frame status, and frames in a real camera application.

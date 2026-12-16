@@ -14,6 +14,9 @@ namespace {
 
 constexpr int kBlockSize = 8;
 constexpr int kDctSize = kBlockSize * kBlockSize;
+// M_PI is a non-standard extension and is absent from some host C++ libraries
+// (notably MinGW). The HAL must compile with the same sources in host tests.
+constexpr double kPi = 3.14159265358979323846;
 
 // Annex K quantisation tables, quality 50.
 const uint8_t kLumaQuant[64] = {
@@ -154,7 +157,7 @@ bool gCosineReady = false;
 void buildCosineTable() {
     for (int u = 0; u < kBlockSize; ++u) {
         for (int x = 0; x < kBlockSize; ++x) {
-            const double angle = (2 * x + 1) * u * M_PI / 16.0;
+            const double angle = (2 * x + 1) * u * kPi / 16.0;
             const double scale = (u == 0) ? (1.0 / std::sqrt(2.0)) : 1.0;
             gCosineTable[u][x] = static_cast<float>(std::cos(angle) * scale * 0.5);
         }
