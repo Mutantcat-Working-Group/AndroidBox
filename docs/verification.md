@@ -1206,3 +1206,20 @@ five frames are logged one by one, because that is where an opening failure
 shows, and after that one line every sixty frames reports that the session is
 still delivering without the flood. An error from `processCaptureResult` is not
 throttled; failures are always worth a line.
+
+## One Rule For "Can You Do This Stream?" (2026-12-16)
+
+`ICameraDevice::isStreamCombinationSupported` is what the framework asks before
+it configures anything, and it answers on the app's behalf: a yes there lets the
+framework pick a size, and no lets it pick another. It returned `true` for every
+combination, so an unsupported size travelled on to `configureStreams`, which
+refused it with `EX_ILLEGAL_ARGUMENT` - surfacing to the app as a configure error
+with nothing to act on.
+
+The rule now lives in one place (`guest/camera-hal/src/streamsupport.{h,cpp}`):
+an output stream, unrotated, in an advertised format, at an advertised size, in
+NORMAL_MODE. The session configures by it and the device answers the framework's
+question by it, so the two can no longer disagree. The format constants the
+session used to keep privately moved there with it; the one it still needs for
+the fill path stayed behind, and the dead copy the compiler pointed at was
+removed rather than silenced.

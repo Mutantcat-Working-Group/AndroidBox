@@ -113,8 +113,10 @@ class CameraHalDeployTests(unittest.TestCase):
         characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
         block = characteristics.split("halFormats()")[1].split("return formats")[0]
         advertised = set(re.findall(r"kHalPixelFormat\w+", block))
-        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
-        guard = session.split("streamIsSupported")[1].split("const int32_t format")[1]
+        # The acceptance rule moved into streamsupport.cpp when the device and
+        # the session started answering from the same one.
+        support = (HAL / "src" / "streamsupport.cpp").read_text(encoding="utf-8")
+        guard = support.split("bool isStreamSupported(")[1].split("const int32_t format")[1]
         guard = guard.split("return true")[0]
         for name in advertised:
             self.assertIn(name, guard,
@@ -304,6 +306,33 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertEqual(throttled, 2,
                          "both the frame line and the returned-buffers line need the counter")
         self.assertIn("deliveredFrames_ <= 5", session)
+
+    def test_the_support_answer_and_the_configure_check_share_one_rule(self):
+        """Two callers ask the same question, so one rule must answer both.
+
+        The framework asks isStreamCombinationSupported before configuring and
+        chooses a size for the app on the strength of the answer. When that
+        answered yes to everything, an unsupported size travelled on to
+        configureStreams and came back as an exception the app could only report
+        as a camera error.
+        """
+        device = (HAL / "src" / "cameradevice.cpp").read_text(encoding="utf-8")
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        support = (HAL / "src" / "streamsupport.cpp").read_text(encoding="utf-8")
+        device_body = device.split("isStreamCombinationSupported(")[1].split("return ::ndk::")[0]
+        self.assertIn("isStreamConfigurationSupported", device_body,
+                      "the device answers from the shared rule")
+        self.assertNotIn("_aidl_return = true", device_body,
+                         "the device must not promise every combination")
+        session_body = session.split("bool CameraDeviceSession::streamIsSupported(")[1].split("}")[0]
+        self.assertIn("isStreamSupported(stream)", session_body,
+                      "the session configures by the shared rule")
+        # The rule itself has to cover what the characteristics advertise.
+        self.assertIn("supportedSizes()", support)
+        for format_constant in ("kHalPixelFormatRgba8888", "kHalPixelFormatBlob",
+                                "kHalPixelFormatImplementationDefined",
+                                "kHalPixelFormatYcbcr420888"):
+            self.assertIn(format_constant, support)
 
     def test_provider_registers_the_declared_service_name(self):
         provider = (HAL / "src" / "cameraprovider.h").read_text(encoding="utf-8")

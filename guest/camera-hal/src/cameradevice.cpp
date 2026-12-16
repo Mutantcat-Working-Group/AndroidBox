@@ -11,6 +11,7 @@
 #include <linux/videodev2.h>
 
 #include "cameradevicesession.h"
+#include "streamsupport.h"
 
 namespace androidbox {
 namespace camera {
@@ -95,11 +96,14 @@ CameraDevice::CameraDevice(std::string videoDevice) : videoDevice_(std::move(vid
 }
 
 ::ndk::ScopedAStatus CameraDevice::isStreamCombinationSupported(
-        const ::aidl::android::hardware::camera::device::StreamConfiguration& /*in_streams*/,
+        const ::aidl::android::hardware::camera::device::StreamConfiguration& in_streams,
         bool* _aidl_return) {
-    // Every combination we advertise in the characteristics is supported, and
-    // anything else is rejected later by configureStreams anyway.
-    *_aidl_return = true;
+    // The framework asks this before it configures, and picks a size for the app
+    // on the strength of the answer. Saying yes to everything pushed an
+    // unsupported size past this check and into configureStreams, which refused
+    // it with an exception the app could only report as a camera error. The same
+    // rule answers both questions now.
+    *_aidl_return = isStreamConfigurationSupported(in_streams);
     return ::ndk::ScopedAStatus::ok();
 }
 

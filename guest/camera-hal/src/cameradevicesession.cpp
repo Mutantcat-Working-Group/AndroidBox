@@ -33,16 +33,17 @@
 #include "characteristics.h"
 #include "jpeg.h"
 #include "pixels.h"
+#include "streamsupport.h"
 
 namespace androidbox {
 namespace camera {
 
 namespace {
 
-// HAL_PIXEL_FORMAT_YCbCr_420_888, the flexible YUV format camera apps ask for.
-// Gralloc may back it with its own YV12 constant, so both are recognised when
-// the layout of a locked buffer is decided.
-constexpr int32_t kHalPixelFormatYcbcr420888 = 35;
+// kHalPixelFormatYcbcr420888 now lives in streamsupport.h, next to the check
+// that decides whether a stream of that format is accepted at all. Gralloc may
+// back it with its own YV12 constant, so both are recognised when the layout of
+// a locked buffer is decided.
 // HAL_PIXEL_FORMAT_YV12 lives in the graphics HAL, not in the NDK's
 // AHardwareBuffer list, so its value is spelled out here.
 constexpr uint32_t kHalPixelFormatYv12 = 0x32315659u;
@@ -81,10 +82,10 @@ using aidl::android::hardware::graphics::common::BufferUsage;
 using aidl::android::hardware::graphics::common::Dataspace;
 using aidl::android::hardware::graphics::common::PixelFormat;
 
-// The formats this camera accepts for an output stream. IMPLEMENTATION_DEFINED
+// The formats this camera accepts for an output stream, minus the YUV one, which
+// lives beside the check that accepts it (streamsupport.h). IMPLEMENTATION_DEFINED
 // is what the framework uses for a preview surface; it is overridden with
 // RGBA_8888 in configureStreams.
-constexpr int32_t kHalPixelFormatRgba8888 = 1;
 constexpr int32_t kHalPixelFormatBlob = 33;
 constexpr int32_t kHalPixelFormatImplementationDefined = 34;
 
@@ -298,29 +299,9 @@ CameraDeviceSession::~CameraDeviceSession() {
 
 bool CameraDeviceSession::streamIsSupported(
         const ::aidl::android::hardware::camera::device::Stream& stream) const {
-    if (stream.streamType != aidl::android::hardware::camera::device::StreamType::OUTPUT) {
-        return false;
-    }
-    if (stream.rotation != aidl::android::hardware::camera::device::StreamRotation::ROTATION_0) {
-        // Rotating a frame would need a second copy of the converter.
-        return false;
-    }
-    const int32_t format = static_cast<int32_t>(stream.format);
-    // The static characteristics advertise exactly these formats, so a stream of
-    // any other format is refused here; the fill path knows how to write all of
-    // them (see fillStreamBuffer, which dispatches on the format of the buffer
-    // the framework actually allocated).
-    if (format != kHalPixelFormatRgba8888 && format != kHalPixelFormatBlob &&
-        format != kHalPixelFormatImplementationDefined && format != kHalPixelFormatYcbcr420888) {
-        return false;
-    }
-    for (const CameraSize& size : supportedSizes()) {
-        if (size.width == static_cast<uint32_t>(stream.width) &&
-            size.height == static_cast<uint32_t>(stream.height)) {
-            return true;
-        }
-    }
-    return false;
+    // One definition of "supported", shared with the answer ICameraDevice gives
+    // the framework before it configures anything.
+    return isStreamSupported(stream);
 }
 
 ::ndk::ScopedAStatus CameraDeviceSession::configureStreams(
