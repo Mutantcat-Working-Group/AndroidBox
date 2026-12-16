@@ -1360,3 +1360,23 @@ chmods `/dev/video*` to 777 before the container session is created, so the
 provider - which runs as `system`, not as `cameraserver` - can open the loopback
 node, and `configureStreams` advertises `CPU_READ_OFTEN | CPU_WRITE_OFTEN` as the
 producer usage, which is what lets a CPU-filled buffer be locked at all.
+
+## One Command For The Evidence (2026-12-16)
+
+Telling a camera that does not work from a camera that was never installed needs
+four facts from four places: whether the provider landed in the vendor overlay,
+whether Android started it and enumerated a device, whether the loopback node
+carries a format the provider can read, and what the provider logged while
+requests were being served. Asking for them one command at a time is how a
+report loses the one that mattered.
+
+`scripts/camera_report.py` collects all four over adb against a running guest and
+prints one report; `--save` writes it to a file. On a machine with the packaged
+application the adb it ships is used automatically, so the command is
+
+    python3 scripts/camera_report.py --save camera.txt
+
+It only reads. Each probe is allowed to fail on its own - no adb, no device, no
+provider, an empty `dumpsys` - and reports why instead of raising, because the
+script is most needed when the guest is half broken. `tests/test_camera_report.py`
+drives it against a stub adb for exactly those cases.
