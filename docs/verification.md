@@ -1872,3 +1872,25 @@ Verification for this round:
 
 No guest was booted. The screenshot makes the remaining real-app frame evidence
 collectable in one command; it does not replace the user's camera test.
+
+## Client Recognition Of The 64-Bit Provider (2026-12-16)
+
+The desktop camera probe now distinguishes AndroidBox's
+`android.hardware.camera.provider@*-external-service` from the legacy upstream
+provider. An arm64-only guest with the external provider installed but zero
+cameras is reported as waiting for Android to expose it, not as permanently
+unable to run a 32-bit HAL. A missing provider now tells the user to re-provision
+and reboot so the 64-bit external provider is installed. Legacy guests that only
+have the upstream provider keep the ABI-specific explanation.
+
+Verification for this round:
+
+- Full unittest suite: 600 tests, OK (one skipped).
+- Media/camera client suite: 48 tests, OK.
+- Regression tests cover external-provider name detection, the zero-device
+  arm64-only message, the legacy 32-bit-only message, and the streamer's
+  one-shell-call probe.
+- Ruff, Python compilation, and `git diff --check`: clean.
+
+No guest was booted. This removes a client-side false diagnosis; real-app frame
+acceptance still requires the user's `camera.txt` and screenshot.

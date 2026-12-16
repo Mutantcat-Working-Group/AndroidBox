@@ -59,17 +59,16 @@ CAMERA_RECONNECT_DELAY_MS = 1500
 CAMERA_STABLE_CONNECTION_SECONDS = 10.0
 CAMERA_WAIT_REPORT_SECONDS = 20.0
 # The bridge serves the same picture over HTTP on the Waydroid bridge address,
-# which the guest browser can open even when the Android image exposes no
-# camera to apps and so no camera app can enumerate a device.
+# which the guest browser can open even before Android exposes the provider to
+# camera apps.
 CAMERA_PREVIEW_HOST = "192.168.240.1"
 CAMERA_PREVIEW_PORT = 7101
 CAMERA_PREVIEW_URL = f"http://{CAMERA_PREVIEW_HOST}:{CAMERA_PREVIEW_PORT}/"
 GUEST_CAMERA_HAL_MISSING = (
-    "This Android image exposes no camera HAL to apps, so Android camera apps see no "
-    "device: upstream Waydroid builds its camera provider for the 32-bit ABI only, and "
-    "the arm64_only images a host without AArch32 uses therefore ship none. The webcam "
-    "picture reaches the Ubuntu support layer instead, where the guest browser shows it "
-    "at " + CAMERA_PREVIEW_URL
+    "No camera provider is installed in /vendor yet. Re-provision and reboot the guest "
+    "so AndroidBox installs its 64-bit external provider; until then Android camera apps "
+    "see no device. The webcam picture is still available in the Camera preview and in "
+    "a guest browser at " + CAMERA_PREVIEW_URL
 )
 # Upstream Waydroid builds its camera HAL for the 32-bit ABI only, on every
 # architecture. A guest that runs 64-bit code alone - Apple Silicon picks the
@@ -89,9 +88,9 @@ GUEST_CAMERA_HAL_NOT_UP_YET = (
     "available in the Camera preview and in a guest browser at " + CAMERA_PREVIEW_URL
 )
 # One shell call answers three separate questions: how many cameras Android
-# sees, which ABIs the image runs (the 32-bit one is what the HAL needs) and
-# whether a provider binary is installed at all. Asking them one by one would
-# triple the number of ADB round trips a single probe costs.
+# sees, which ABIs the image runs and which provider binary is installed. The
+# external provider is AArch64; the upstream provider still needs its 32-bit
+# companion ABI. Asking one by one would triple the ADB round trips.
 CAMERA_PROBE_SHELL = (
     "dumpsys media.camera; getprop ro.product.cpu.abilist; "
     "ls /vendor/bin/hw 2>/dev/null | grep camera.provider"
@@ -217,17 +216,25 @@ def parse_guest_camera_probe(output):
             "camera.provider" in text)
 
 
-def guest_camera_hal_note(count, abilist, provider_present):
+def parse_guest_external_camera_provider(output):
+    """Whether the installed provider is AndroidBox's 64-bit external service."""
+    return re.search(r"android\.hardware\.camera\.provider@[0-9.]+-external-service",
+                     output or "") is not None
+
+
+def guest_camera_hal_note(count, abilist, provider_present, external_provider=False):
     """Explain a guest that exposes no camera, or None when there is nothing to say.
 
-    "No camera HAL" and "a 32-bit HAL that this guest cannot run" need very
-    different answers from the user, and only the second one is permanent, so
-    the probe separates them instead of reporting one vague failure.
+    The bundled external provider is AArch64, so a zero count on an arm64-only
+    guest means it is still starting, not that the legacy 32-bit HAL can never
+    run. Older guests with only the upstream provider keep the ABI explanation.
     """
     if count:
         return None
     if not provider_present:
         return GUEST_CAMERA_HAL_MISSING
+    if external_provider:
+        return GUEST_CAMERA_HAL_NOT_UP_YET
     companion = CAMERA_HAL_COMPANION_ABI.get(abilist[0] if abilist else "")
     if companion and companion not in abilist:
         return GUEST_CAMERA_HAL_32BIT_ONLY
@@ -495,7 +502,9 @@ if CAMERA_STACK:
             if count:
                 self.status.emit(f"The guest exposes {count} camera device(s) to Android")
                 return
-            self.status.emit(guest_camera_hal_note(count, abilist, provider))
+            self.status.emit(guest_camera_hal_note(
+                count, abilist, provider,
+                external_provider=parse_guest_external_camera_provider(result.stdout)))
 
         def _disconnected(self):
             if self.camera is None and self._device is None:

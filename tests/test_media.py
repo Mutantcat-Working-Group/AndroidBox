@@ -191,11 +191,24 @@ class CameraStreamTests(unittest.TestCase):
         self.assertIsNone(camera.guest_camera_hal_note(2, ["arm64-v8a"], True))
         self.assertIsNone(camera.guest_camera_hal_note(1, [], False))
 
-    def test_a_64bit_only_guest_reports_why_the_hal_cannot_run(self):
+    def test_a_64bit_only_guest_reports_why_the_legacy_hal_cannot_run(self):
         note = camera.guest_camera_hal_note(0, ["arm64-v8a"], True)
         self.assertEqual(note, camera.GUEST_CAMERA_HAL_32BIT_ONLY)
         self.assertIn(camera.CAMERA_PREVIEW_URL, note)
         self.assertIn("Camera preview", note)
+
+    def test_the_64bit_external_provider_is_not_mistaken_for_the_legacy_hal(self):
+        self.assertTrue(camera.parse_guest_external_camera_provider(
+            "Number of camera devices: 0\narm64-v8a\n"
+            "android.hardware.camera.provider@2.4-external-service"))
+        self.assertTrue(camera.parse_guest_external_camera_provider(
+            "android.hardware.camera.provider@2.7-external-service"))
+        self.assertFalse(camera.parse_guest_external_camera_provider(
+            "android.hardware.camera.provider@2.7-service"))
+        self.assertEqual(
+            camera.guest_camera_hal_note(0, ["arm64-v8a"], True, external_provider=True),
+            camera.GUEST_CAMERA_HAL_NOT_UP_YET,
+            "the bundled provider is AArch64; a zero count means it is still starting")
 
     def test_a_guest_that_can_run_the_hal_only_waits_for_it(self):
         # 32-bit support present: the installed HAL has every chance of coming
@@ -206,8 +219,10 @@ class CameraStreamTests(unittest.TestCase):
                          camera.GUEST_CAMERA_HAL_NOT_UP_YET)
 
     def test_an_image_without_a_provider_reports_a_missing_hal(self):
-        self.assertEqual(camera.guest_camera_hal_note(0, ["arm64-v8a"], False),
-                         camera.GUEST_CAMERA_HAL_MISSING)
+        note = camera.guest_camera_hal_note(0, ["arm64-v8a"], False)
+        self.assertEqual(note, camera.GUEST_CAMERA_HAL_MISSING)
+        self.assertIn("64-bit external provider", note)
+        self.assertIn("re-provision", note.lower())
 
     @unittest.skipUnless(camera.CAMERA_STACK, "QtMultimedia unavailable")
     def test_a_guest_without_a_camera_hal_says_so(self):
@@ -218,7 +233,7 @@ class CameraStreamTests(unittest.TestCase):
         blind = subprocess.CompletedProcess([], 0, "Number of camera devices: 0", "")
         with patch("androidbox.camera.run", return_value=blind):
             streamer._run_guest_camera_probe()
-        self.assertIn("no camera HAL", reports[0])
+        self.assertIn("64-bit external provider", reports[0])
         answering = subprocess.CompletedProcess([], 0, "Number of camera devices: 1", "")
         with patch("androidbox.camera.run", return_value=answering):
             streamer._run_guest_camera_probe()
@@ -238,7 +253,8 @@ class CameraStreamTests(unittest.TestCase):
         command = call.call_args[0][0]
         self.assertIn("shell", command)
         self.assertIn(camera.CAMERA_PROBE_SHELL, command)
-        self.assertEqual(reports, [camera.GUEST_CAMERA_HAL_32BIT_ONLY])
+        self.assertEqual(reports, [camera.GUEST_CAMERA_HAL_NOT_UP_YET],
+                         "the external provider in this probe is already 64-bit")
 
     @unittest.skipUnless(camera.CAMERA_STACK, "QtMultimedia unavailable")
     def test_a_probe_that_cannot_run_stays_quiet(self):
