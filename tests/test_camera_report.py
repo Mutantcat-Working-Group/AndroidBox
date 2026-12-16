@@ -263,6 +263,46 @@ class CameraReportTests(unittest.TestCase):
         self.assertIn("== Conclusion ==", text)
         self.assertIn("Camera provider binder service", text)
 
+    def test_screenshot_capture_writes_the_android_screen(self):
+        report = load()
+        png = b"\x89PNG\r\n\x1a\nscreen"
+        completed = SimpleNamespace(returncode=0, stdout=png, stderr=b"")
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "camera-screen.png"
+            with patch.object(report.subprocess, "run", return_value=completed) as run:
+                status = report.capture_screenshot("adb path", "emulator-5554", target)
+            self.assertEqual(target.read_bytes(), png)
+            self.assertIn("saved", status)
+            run.assert_called_once_with(
+                ["adb path", "-s", "emulator-5554", "exec-out", "screencap", "-p"],
+                capture_output=True, timeout=30)
+
+    def test_screenshot_capture_rejects_non_png_output(self):
+        report = load()
+        completed = SimpleNamespace(returncode=0, stdout=b"not a png", stderr=b"")
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "camera-screen.png"
+            with patch.object(report.subprocess, "run", return_value=completed):
+                status = report.capture_screenshot("adb", None, target)
+            self.assertIn("did not return a PNG", status)
+            self.assertFalse(target.exists())
+
+    def test_screenshot_failure_is_recorded_without_losing_the_report(self):
+        report = load()
+        with tempfile.TemporaryDirectory() as directory:
+            adb = str(StubAdb(directory).path)
+            saved = Path(directory) / "camera.txt"
+            screen = Path(directory) / "camera-screen.png"
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                code = report.main(["--adb", adb, "--save", str(saved),
+                                    "--screenshot", str(screen)])
+            text = saved.read_text(encoding="utf-8")
+        self.assertEqual(code, 0)
+        self.assertIn("== Android screen screenshot ==", text)
+        self.assertIn("did not return a PNG", text)
+        self.assertIn("== Conclusion ==", text)
+
     def test_adb_is_found_where_the_application_keeps_it(self):
         report = load()
         self.assertEqual(report.ADB_CANDIDATES[0], SCRIPT.parent.parent / "build" / "platform-tools" / "adb")

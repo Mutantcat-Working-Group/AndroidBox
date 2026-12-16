@@ -13,6 +13,10 @@ report. It reads and reports only; nothing on the guest is changed.
 
     python scripts/camera_report.py                 # print the report
     python scripts/camera_report.py --save camera.txt
+    python scripts/camera_report.py --save camera.txt --screenshot camera-screen.png
+
+The optional screenshot captures the current Android screen through adb. Open the
+camera app first; the PNG is evidence of what the app actually displayed.
 
 adb comes from the same places the application takes it from: the frozen bundle
 when this runs beside one, the staged platform-tools directory in a checkout, or
@@ -32,6 +36,7 @@ from pathlib import Path
 import urllib.request
 
 REPORT_ROOT = Path(__file__).resolve().parent.parent
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 ADB_CANDIDATES = (
     REPORT_ROOT / "build" / "platform-tools" / "adb",
     REPORT_ROOT / "AndroidBox.app" / "Contents" / "Resources" / "runtime" / "bin" / "adb",
@@ -181,6 +186,30 @@ def probe(adb: str, serial: str | None, arguments: list[str], keep: tuple[str, .
     return "\n".join(f"  {line.rstrip()}" for line in text.splitlines()) or "  (empty)"
 
 
+def capture_screenshot(adb: str, serial: str | None, target: str | Path) -> str:
+    """Save the current Android screen as PNG evidence without changing the guest."""
+    command = [adb] + (["-s", serial] if serial else []) + ["exec-out", "screencap", "-p"]
+    try:
+        completed = subprocess.run(command, capture_output=True, timeout=30)
+    except OSError as error:
+        return f"failed: {error}"
+    except subprocess.TimeoutExpired:
+        return "failed: adb screencap timed out"
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", errors="replace").strip()
+        detail = " ".join(detail.splitlines()) or f"exit status {completed.returncode}"
+        return f"failed: {detail}"
+    if not completed.stdout.startswith(PNG_SIGNATURE):
+        return "failed: adb screencap did not return a PNG"
+    path = Path(target)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(completed.stdout)
+    except OSError as error:
+        return f"failed: {error}"
+    return f"saved {path} ({len(completed.stdout)} bytes)"
+
+
 def section(report: str, heading: str) -> str:
     """The body of one section, or an empty string when it is not there."""
     marker = f"== {heading} =="
@@ -302,11 +331,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--save", help="write the report here as well as printing it")
     parser.add_argument("--preview-port", type=int,
                         help="host port forwarded to the camera bridge preview/status service")
+    parser.add_argument("--screenshot",
+                        help="save an Android screen PNG as camera-app frame evidence")
     options = parser.parse_args(argv)
     adb = find_adb(options.adb)
     preview_port = options.preview_port or find_preview_port()
-    report = build_report(adb, adb_serial(adb), preview_port)
+    serial = adb_serial(adb)
+    report = build_report(adb, serial, preview_port)
     conclusion = "\n".join(verdict(report))
+    if options.screenshot:
+        screenshot = capture_screenshot(adb, serial, options.screenshot)
+        report += f"\n== Android screen screenshot ==\n  {screenshot}\n"
     print(report)
     print("== Conclusion ==\n" + conclusion)
     if options.save:

@@ -1851,3 +1851,24 @@ Verification for this round:
 No guest was booted. End-to-end acceptance still requires `dumpsys media.camera`
 enumeration above zero, recent host-written frame evidence correlated with a
 provider result, and frames in a real camera application.
+
+## Camera App Screenshot Evidence (2026-12-16)
+
+`camera_report.py --screenshot camera-screen.png` now captures the current
+Android screen through `adb exec-out screencap -p` while collecting `camera.txt`.
+The PNG is optional, best-effort evidence of what a real camera app displayed;
+open the camera app before running the command. The command validates the PNG
+signature, records capture failures in the report without discarding the camera
+probes, and uses an argument list rather than a shell so adb paths with spaces
+and Windows remain supported.
+
+Verification for this round:
+
+- Full unittest suite: 599 tests, OK (one skipped).
+- Camera/bridge/report/HAL/packaging suites: 169 tests, OK.
+- Screenshot tests cover PNG bytes and device pinning, non-PNG rejection, and
+  preserving the report when capture fails.
+- Ruff, Python compilation, and `git diff --check`: clean.
+
+No guest was booted. The screenshot makes the remaining real-app frame evidence
+collectable in one command; it does not replace the user's camera test.
