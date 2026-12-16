@@ -101,8 +101,13 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
     builder.addByte(ANDROID_CONTROL_AE_LOCK_AVAILABLE, &aeLockAvailable, 1);
     const uint8_t awbLockAvailable = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_FALSE;
     builder.addByte(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, &awbLockAvailable, 1);
-    const uint8_t afModes[] = {ANDROID_CONTROL_AF_MODE_OFF, ANDROID_CONTROL_AF_MODE_AUTO};
-    builder.addByte(ANDROID_CONTROL_AF_AVAILABLE_MODES, afModes, 2);
+    // Off is the only autofocus mode a fixed focus lens has, and it is what the
+    // reference external camera HAL advertises. Offering AUTO as well would tell
+    // an application that focus can settle: it would set AUTO, then wait for
+    // AF_STATE_FOCUSED_LOCKED before it lets the user take a picture, and a
+    // provider that always reports INACTIVE never gets there.
+    const uint8_t afModes[] = {ANDROID_CONTROL_AF_MODE_OFF};
+    builder.addByte(ANDROID_CONTROL_AF_AVAILABLE_MODES, afModes, 1);
     const int32_t maxRegions[3] = {0, 0, 0};
     builder.addInt32(ANDROID_CONTROL_MAX_REGIONS, maxRegions, 3);
     const uint8_t videoStabilization = ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF;

@@ -1402,3 +1402,20 @@ When adb cannot reach the guest at all it says that instead of reporting five
 guesses, and when nothing in the log names a failure it says so rather than
 inventing one. Each rule is decided by one section, so the conclusion can be
 checked against the evidence above it.
+
+## A Fixed Focus Lens That Claimed To Focus (2026-12-16)
+
+`ANDROID_CONTROL_AF_AVAILABLE_MODES` offered OFF and AUTO while every result
+reported `AF_STATE_INACTIVE`. An application reads the advertised modes, picks
+one, and waits for the matching state: with AUTO selected and INACTIVE reported
+forever, an app that keeps the shutter disabled until
+`AF_STATE_FOCUSED_LOCKED` arrives never lets a picture be taken.
+
+The loopback camera has no lens to move, so OFF is now the only mode offered -
+which is also what the reference external camera HAL advertises for exactly this
+kind of device - and INACTIVE is the state the documentation pairs with it. The
+test asserts the two agree, so a future mode cannot be added without the state
+that goes with it.
+
+AE and AWB were already consistent: both report CONVERGED, so an application that
+waits for exposure and white balance to settle before capturing proceeds.

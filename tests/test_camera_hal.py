@@ -267,6 +267,23 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertEqual(sorted(settings_written - request_keys), [],
                          "the default request settings use keys that are not request keys")
 
+    def test_a_fixed_focus_lens_does_not_offer_to_focus(self):
+        """Offering a focus mode the provider cannot reach stalls a camera app.
+
+        Applications read the available modes, pick one, and then wait for the
+        matching state in the result - many of them keep the shutter disabled
+        until AF_STATE_FOCUSED_LOCKED arrives. The loopback camera has no lens to
+        move, so advertising AUTO would promise a state that never comes; it stays
+        in INACTIVE, which is the state the documentation pairs with OFF.
+        """
+        characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
+        modes = re.search(r"const uint8_t afModes\[\] = \{([^}]*)\}", characteristics)
+        self.assertIsNotNone(modes, "the autofocus modes have to be named in one place")
+        self.assertEqual([mode.strip() for mode in modes.group(1).split(",")],
+                         ["ANDROID_CONTROL_AF_MODE_OFF"])
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        self.assertIn("ANDROID_CONTROL_AF_STATE_INACTIVE", session)
+
     def test_the_required_characteristics_of_a_backward_compatible_camera(self):
         """The keys an app may read without checking they exist.
 
