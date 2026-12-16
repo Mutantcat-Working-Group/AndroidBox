@@ -58,6 +58,53 @@ class HostCompiledTests(unittest.TestCase):
         """Planar and interleaved YUV, the downscale, and the RGBA path."""
         self.run_host_check("pixels")
 
+    def test_colour_conversion_agrees_with_an_independent_implementation(self):
+        """The matrix the HAL applies, recomputed here from the same standard.
+
+        The C++ checks compare the code against numbers worked out from the
+        formulas it implements, which cannot catch a formula that is wrong for
+        every input - a swapped U and V, or the coefficients of another standard.
+        This one reads the frame and the conversion the provider wrote, recomputes
+        the conversion in floating point here, and compares pixel by pixel.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "converted"
+            self.run_host_check("pixels", extra_args=(str(base),))
+            width, height = 64, 48
+            frame = base.with_suffix(".yu12").read_bytes()
+            converted = base.with_suffix(".rgba").read_bytes()
+            self.assertEqual(len(frame), width * height * 3 // 2)
+            self.assertEqual(len(converted), width * height * 4)
+
+            luma = frame[:width * height]
+            uPlane = frame[width * height:width * height + width * height // 4]
+            vPlane = frame[width * height + width * height // 4:]
+
+            def expected(y, u, v):
+                # Limited range BT.601, the matrix every camera YUV buffer is in.
+                c = (y - 16) * 1.164
+                return (c + 1.596 * (v - 128), c - 0.391 * (u - 128) - 0.813 * (v - 128),
+                        c + 2.018 * (u - 128))
+
+            worst = 0
+            spread = 0
+            for row in range(height):
+                for column in range(width):
+                    y = luma[row * width + column]
+                    u = uPlane[(row // 2) * (width // 2) + column // 2]
+                    v = vPlane[(row // 2) * (width // 2) + column // 2]
+                    wanted = [max(0, min(255, value)) for value in expected(y, u, v)]
+                    index = (row * width + column) * 4
+                    got = converted[index:index + 3]
+                    self.assertEqual(converted[index + 3], 255, "alpha is opaque")
+                    for channel, want in zip(got, wanted):
+                        # The provider works in fixed point; a unit either way is
+                        # rounding, anything more is a different formula.
+                        worst = max(worst, abs(channel - want))
+                    spread = max(spread, max(got) - min(got))
+            self.assertLessEqual(worst, 2, f"largest channel difference was {worst}")
+            self.assertGreater(spread, 150, "the frame should visit saturated colours")
+
     def test_metadata_blob_matches_the_format_the_framework_parses(self):
         """Header, entry table, inline values, spilled data, and read back."""
         self.run_host_check("metadata")

@@ -14,6 +14,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -218,6 +219,47 @@ void testRgbaConversionUsesTheSameSamples() {
     }
 }
 
+// The neutral frame above proves the offset and the clipping, but every colour
+// matrix produces grey from neutral chroma: swapping U and V, or using the
+// coefficients of another standard, still yields 128,128,128. These cases come
+// from the limited range BT.601 formulas the HAL implements, written out so a
+// reader can check them:
+//   R = 1.164(Y-16) + 1.596(V-128)
+//   G = 1.164(Y-16) - 0.391(U-128) - 0.813(V-128)
+//   B = 1.164(Y-16) + 2.018(U-128)
+void testRgbaConversionFollowsTheColourMatrix() {
+    struct Case {
+        const char* what;
+        unsigned y, u, v;
+        int red, green, blue;
+    };
+    // Worked out by hand from the formulas above - a strong red is a small U, a
+    // strong blue a large U and a small V, and the skin tone is the mixed case
+    // that a swapped matrix gets wrong without leaving the legal range.
+    const Case cases[] = {
+            {"strong blue", 41, 240, 110, 0, 0, 255},
+            {"strong red", 81, 90, 240, 255, 0, 0},
+            {"green", 145, 54, 34, 0, 255, 1},
+            {"skin", 150, 100, 170, 223, 133, 100},
+    };
+    for (const Case& one : cases) {
+        // A 2x2 frame: four luma samples, one U, one V.
+        std::vector<unsigned char> frame(2 * 2 * 3 / 2, 0);
+        for (int pixel = 0; pixel < 4; ++pixel) {
+            frame[pixel] = static_cast<unsigned char>(one.y);
+        }
+        frame[4] = static_cast<unsigned char>(one.u);
+        frame[5] = static_cast<unsigned char>(one.v);
+        std::vector<unsigned char> rgba(2 * 2 * 4, 0);
+        expectTrue(androidbox::camera::convertYu12ToRgba(frame.data(), 2, 2, 2, 2, 2,
+                                                         rgba.data()),
+                   one.what);
+        expectEq(rgba[0], one.red, one.what);
+        expectEq(rgba[1], one.green, one.what);
+        expectEq(rgba[2], one.blue, one.what);
+    }
+}
+
 // A missing plane is a programming error in the caller, and writing through a
 // null pointer is how it would otherwise be discovered.
 void testMissingPlanesAreRefused() {
@@ -232,12 +274,62 @@ void testMissingPlanesAreRefused() {
 
 }  // namespace
 
-int main() {
+constexpr unsigned kSweepWidth = 64;
+
+unsigned char sweepLuma(unsigned, unsigned column) {
+    return static_cast<unsigned char>(16 + column * 235 / (kSweepWidth - 1));
+}
+
+unsigned char blockU(unsigned row, unsigned column) {
+    return static_cast<unsigned char>(32 + ((row / 8) * 4 + column / 8) * 6);
+}
+
+unsigned char blockV(unsigned row, unsigned column) {
+    return static_cast<unsigned char>(224 - ((row / 8) * 4 + column / 8) * 6);
+}
+
+// Writes a frame and its conversion side by side, so the test runner can
+// recompute the conversion with an implementation of its own. The checks above
+// compare the code against numbers worked out from the same formulas it
+// implements; this one compares it against arithmetic it has never seen.
+int writeConvertedFrame(const char* basePath) {
+    constexpr unsigned kWidth = kSweepWidth;
+    constexpr unsigned kHeight = 48;
+    // Luma sweeps left to right, and each 8x8 chroma block carries its own U and
+    // V pair, so the image visits a wide spread of colours.
+    const std::vector<unsigned char> frame =
+            makeYu12(kWidth, kHeight, sweepLuma, blockU, blockV);
+    std::vector<unsigned char> rgba(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+    if (!androidbox::camera::convertYu12ToRgba(frame.data(), kWidth, kHeight, kWidth, kWidth,
+                                               kHeight, rgba.data())) {
+        std::printf("FAIL the frame could not be converted\n");
+        return 1;
+    }
+    const std::string base(basePath);
+    FILE* frameFile = std::fopen((base + ".yu12").c_str(), "wb");
+    FILE* rgbaFile = std::fopen((base + ".rgba").c_str(), "wb");
+    if (frameFile == nullptr || rgbaFile == nullptr) {
+        std::printf("FAIL could not write %s\n", basePath);
+        return 1;
+    }
+    std::fwrite(frame.data(), 1, frame.size(), frameFile);
+    std::fwrite(rgba.data(), 1, rgba.size(), rgbaFile);
+    std::fclose(frameFile);
+    std::fclose(rgbaFile);
+    std::printf("pixels: wrote a %ux%u frame and its conversion\n", kWidth, kHeight);
+    return 0;
+}
+
+int main(int argc, char** argv) {
     testPlanarCopyIsExact();
     testInterleavedChromaHonoursPixelStride();
     testDownscaleAveragesLuma();
     testRgbaConversionUsesTheSameSamples();
+    testRgbaConversionFollowsTheColourMatrix();
     testMissingPlanesAreRefused();
+    if (argc > 1 && writeConvertedFrame(argv[1]) != 0) {
+        return 1;
+    }
     if (failures == 0) {
         std::printf("pixels: all checks passed\n");
         return 0;

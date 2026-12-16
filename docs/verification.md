@@ -1305,3 +1305,22 @@ and reader agreed with each other and disagreed with the format. The check in
 Pillow and asserts that a left-to-right ramp survives as one; the C++ test alone
 only proves the segment structure is walkable. After the fixes a real decoder
 returns the frame with its quadrants and gradient intact.
+
+## The Colour Matrix Against A Second Opinion (2026-12-16)
+
+The same discipline the JPEG work forced: a check that only compares the code
+with numbers derived from the formulas it implements cannot see a formula that is
+wrong for every input. The RGBA conversion accepted a flat grey frame and every
+colour matrix produces grey from neutral chroma, so a swapped U and V would have
+passed.
+
+`pixels.cpp` now writes a 64x48 frame and the conversion it produced, and
+`tests/test_camera_hal_host.py` recomputes the conversion in floating point from
+the limited range BT.601 formulas and compares all 3,072 channels. The largest
+difference allowed is one unit - the provider works in fixed point - and the
+frame has to visit saturated colours, so a conversion that quietly greyed the
+image would fail too.
+
+The test was checked against a deliberate defect rather than trusted: swapping U
+and V in `yuvToRgba` makes both the C++ colour cases and the independent
+comparison fail, and restoring it makes them pass again.
