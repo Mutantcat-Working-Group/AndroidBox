@@ -1281,3 +1281,27 @@ provider logs what was asked for against what the framework actually allocated -
 `stream 0: asked for 640x480 format 0x23; the buffer is 640x480 format 0x23
 stride 640, 1 layer(s)`. A black preview is nearly always those two disagreeing,
 and until now neither side of the comparison was in the log.
+
+## Still Capture Was Producing A File No Decoder Would Open (2026-12-16)
+
+The JPEG encoder had never been decoded by anything but itself. Compiling
+`jpeg.cpp` on this machine and handing its output to Pillow - a real libjpeg -
+found three defects in the bitstream, in increasing order of severity:
+
+- **The quantisation table segment was one byte short.** Its length field said
+  sixty-six bytes while sixty-seven were written, because the table-info byte was
+  not counted. A decoder that trusts the length lands in the middle of the next
+  marker.
+- **The DC luminance table described eleven codes but carried twelve values**, so
+  the twelfth difference category had no code at all.
+- **Both AC tables were shifted by one entry.** They were written without the
+  unused first slot, which moved every count down a length and left the final
+  count describing fifteen-bit codes. That is an invalid prefix code, and
+  libjpeg rejected the whole image rather than decode it.
+
+Each is invisible to a round trip through the encoder's own tables: the writer
+and reader agreed with each other and disagreed with the format. The check in
+`tests/test_camera_hal_host.py` therefore decodes the encoder's output with
+Pillow and asserts that a left-to-right ramp survives as one; the C++ test alone
+only proves the segment structure is walkable. After the fixes a real decoder
+returns the frame with its quadrants and gradient intact.
