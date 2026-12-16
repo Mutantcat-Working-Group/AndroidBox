@@ -107,16 +107,45 @@ class SeedTests(unittest.TestCase):
         The seed ISO carries the payload into the guest on first boot, so shipping
         them means unpacking two gigabytes that nothing in the guest reads. The
         provider binary itself has to survive: provision.sh installs it.
+
+        The tree is built here rather than read from this checkout, because a
+        checkout that has never built the provider - which is every CI run of the
+        unit tests - has no build directory to assert about, and a check that only
+        passes on the machine that wrote the code checks nothing.
         """
         with tempfile.TemporaryDirectory() as directory:
-            archive = seed.write_payload_archive(Path(directory) / seed.PAYLOAD_ARCHIVE)
+            root = Path(directory) / "payload"
+            build = root / "guest" / "camera-hal" / "build"
+            provider = build / seed_camera_hal_name
+            provider.parent.mkdir(parents=True)
+            provider.write_bytes(b"\x7fELF")
+            (build / "obj" / "gen").mkdir(parents=True)
+            (build / "obj" / "gen" / "jpeg.o").write_bytes(b"o")
+            toolchain = root / "guest" / "camera-hal" / ".deps" / "ndk" / "toolchain.tar"
+            toolchain.parent.mkdir(parents=True)
+            toolchain.write_bytes(b"t")
+            source = root / "guest" / "camera-hal" / "src" / "jpeg.cpp"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"//")
+            (root / "guest" / "provision.sh").write_bytes(b"#!/bin/sh\n")
+            cached = root / "guest" / "__pycache__" / "seed.cpython-312.pyc"
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(b"c")
+            for entry in seed.PAYLOAD_ENTRIES:
+                if not (root / entry).exists():
+                    (root / entry).mkdir()
+            archive = seed.write_payload_archive(Path(directory) / seed.PAYLOAD_ARCHIVE, root=root)
             with archive.open("rb") as stream, tarfile.open(fileobj=stream, mode="r:gz") as tar:
                 names = tar.getnames()
         self.assertFalse([name for name in names if ".deps" in name],
                          "the NDK cache belongs to the build, not to the guest")
-        self.assertFalse([name for name in names if ".camera-hal/build/obj" in name])
+        self.assertFalse([name for name in names if "/build/obj" in name],
+                         "object files belong to the build, not to the guest")
+        self.assertFalse([name for name in names if "__pycache__" in name])
         hal = [name for name in names if name.endswith(seed_camera_hal_name)]
         self.assertEqual(len(hal), 1, f"the provider binary must travel: {hal}")
+        self.assertIn(f"{seed.PAYLOAD_DIRECTORY}/guest/camera-hal/src/jpeg.cpp", names,
+                      "the provider's sources still travel, since provision.sh builds nothing")
 
     def test_write_payload_archive_is_deterministic(self):
         with tempfile.TemporaryDirectory() as directory:
