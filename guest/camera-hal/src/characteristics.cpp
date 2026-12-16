@@ -352,8 +352,20 @@ std::vector<uint8_t> buildDefaultRequestSettings(int templateType) {
     builder.addByte(ANDROID_STATISTICS_FACE_DETECT_MODE, &faceDetect, 1);
     const uint8_t videoStabilization = ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF;
     builder.addByte(ANDROID_CONTROL_VIDEO_STABILIZATION_MODE, &videoStabilization, 1);
-    const uint8_t intent = templateType == 2 ? ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE
-                                             : ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
+    // The template the framework asks for says what the app is doing, and 3A
+    // behaves differently for a still capture than it does for a preview, so the
+    // intent is derived rather than left at PREVIEW for everything but stills.
+    // AIDL RequestTemplate: PREVIEW 1, STILL_CAPTURE 2, VIDEO_RECORD 3, MANUAL 4,
+    // ZERO_SHUTTER_LAG 5 - the last one is not supported by this provider, so it
+    // is answered with the preview intent, which is what its fallback expects.
+    uint8_t intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
+    if (templateType == 2) {
+        intent = ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE;
+    } else if (templateType == 3) {
+        intent = ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD;
+    } else if (templateType == 4) {
+        intent = ANDROID_CONTROL_CAPTURE_INTENT_MANUAL;
+    }
     builder.addByte(ANDROID_CONTROL_CAPTURE_INTENT, &intent, 1);
     const uint8_t jpegQuality = 90;
     builder.addByte(ANDROID_JPEG_QUALITY, &jpegQuality, 1);

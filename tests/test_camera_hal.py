@@ -265,6 +265,30 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertEqual(sorted(settings_written - request_keys), [],
                          "the default request settings use keys that are not request keys")
 
+    def test_every_request_template_gets_the_intent_the_app_asked_for(self):
+        """3A behaves differently for a still capture than for a preview.
+
+        The framework asks for a template by number (PREVIEW 1, STILL_CAPTURE 2,
+        VIDEO_RECORD 3, MANUAL 4, ZERO_SHUTTER_LAG 5). Answering all of them but
+        the still capture with the preview intent makes a video recording behave
+        like a viewfinder.
+        """
+        characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
+        settings = characteristics.split("buildDefaultRequestSettings(int templateType)")[1]
+        body = settings.split("return builder.build()")[0]
+        # PREVIEW is the default, so it needs no branch of its own; the other
+        # three templates each have to name their intent explicitly.
+        self.assertIn("uint8_t intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;", body)
+        for template, intent in ((2, "ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE"),
+                                 (3, "ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD"),
+                                 (4, "ANDROID_CONTROL_CAPTURE_INTENT_MANUAL")):
+            self.assertIn(f"templateType == {template}", body,
+                          f"template {template} has no intent of its own")
+            self.assertIn(intent, body, f"template {template} never uses {intent}")
+        # Zero shutter lag is not something this provider advertises, so it must
+        # not claim the ZSL intent either; the preview intent is its fallback.
+        self.assertNotIn("ANDROID_CONTROL_CAPTURE_INTENT_ZERO_SHUTTER_LAG", body)
+
     def test_provider_registers_the_declared_service_name(self):
         provider = (HAL / "src" / "cameraprovider.h").read_text(encoding="utf-8")
         names = re.findall(r'kServiceName\s*=\s*"([^"]+)"', provider)
