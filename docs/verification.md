@@ -1151,3 +1151,37 @@ sent; and a truncated blob is refused or at worst still safe to query.
 One assertion in the first version of the test was itself wrong - a loop that
 claimed to check an entry's type while comparing a tag it had already ruled out -
 and it was removed rather than made to pass.
+
+## Declared Keys And Written Keys (2026-12-16)
+
+Two cross-checks between what the provider writes and what it advertises turned
+up three real defects, all of the same shape: a tag that travels in a blob the
+framework validates against a list the provider publishes, and that the list did
+not contain.
+
+- `ANDROID_CONTROL_AE_STATE`, `ANDROID_CONTROL_AWB_STATE` and
+  `ANDROID_JPEG_SIZE` were written into every `CaptureResult` without being
+  listed in `ANDROID_REQUEST_AVAILABLE_RESULT_KEYS`. Camera3 checks each result
+  entry against that list and rejects the whole result when one is missing from
+  it, so those three tags were enough to lose every frame the HAL produced while
+  its own log said the frames had been delivered. `ANDROID_JPEG_SIZE` also had to
+  leave the request list, where it had been put by mistake: it is a result key,
+  the HAL is never asked for it.
+- `ANDROID_CONTROL_AE_TARGET_FPS_RANGE` is set in the default request settings
+  but was not listed in `ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS`, so the template
+  the HAL hands out advertised a key the provider never said it understood.
+
+`tests/test_camera_hal.py` now holds both directions: every tag the session
+writes (including the settings it echoes into the result) has to be a declared
+result key, every tag it echoes has to be a declared request key, and the
+characteristics and default settings have to stay within the lists they publish.
+
+One deviation is left alone deliberately, and recorded here so it is a decision
+rather than an oversight: `ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS`
+contains an entry for the BLOB format, which the CDD describes as list-of-non-JPEG
+territory, and the stall durations carry a zero for the non-JPEG formats. The
+framework currently accepts all of it - a live guest enumerated the camera and
+parsed all 54 metadata entries - so changing layout the camera initialisation
+already accepts is not worth the risk of a regression that would be invisible
+without a guest to test in. It is the first thing to revisit if frame rate
+handling turns out to be wrong.

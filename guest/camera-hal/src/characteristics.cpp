@@ -218,6 +218,7 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
 
     const int32_t requestKeys[] = {
         ANDROID_CONTROL_AE_MODE,
+        ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
         ANDROID_CONTROL_AF_MODE,
         ANDROID_CONTROL_AWB_MODE,
         ANDROID_CONTROL_CAPTURE_INTENT,

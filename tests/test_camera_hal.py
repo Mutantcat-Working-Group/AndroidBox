@@ -233,6 +233,38 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertEqual(sorted(echoed - request_keys), [],
                          "the session echoes settings it never declared as request keys")
 
+    def test_characteristics_advertise_every_key_they_carry(self):
+        """The framework checks a provider's own advertising against its keys.
+
+        Everything buildCharacteristics() writes has to appear in
+        ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, and everything
+        buildDefaultRequestSettings() writes has to appear in
+        ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS. A key on the wrong side of that
+        line is either dropped from every request or reported as an undeclared
+        key at configure time.
+        """
+        characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
+
+        def array_items(name):
+            block = characteristics.split(f"const int32_t {name}[] = {{")[1]
+            return set(re.findall(r"(ANDROID_\w+)", block.split("};")[0]))
+
+        characteristics_keys = array_items("characteristicsKeys")
+        request_keys = array_items("requestKeys")
+        split = characteristics.index("std::vector<uint8_t> buildDefaultRequestSettings")
+        static_part, settings_part = characteristics[:split], characteristics[split:]
+        # The three "available keys" arrays describe themselves and are not
+        # listed among the keys they advertise.
+        available = {"ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS",
+                     "ANDROID_REQUEST_AVAILABLE_RESULT_KEYS",
+                     "ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS"}
+        static_written = set(re.findall(r"builder\.add\w+\((ANDROID_\w+)", static_part))
+        settings_written = set(re.findall(r"builder\.add\w+\((ANDROID_\w+)", settings_part))
+        self.assertEqual(sorted(static_written - characteristics_keys - available), [],
+                         "these characteristics are not advertised as such")
+        self.assertEqual(sorted(settings_written - request_keys), [],
+                         "the default request settings use keys that are not request keys")
+
     def test_provider_registers_the_declared_service_name(self):
         provider = (HAL / "src" / "cameraprovider.h").read_text(encoding="utf-8")
         names = re.findall(r'kServiceName\s*=\s*"([^"]+)"', provider)
