@@ -152,6 +152,14 @@ class LatestFrameTests(unittest.TestCase):
         self.assertEqual(latest.status()["source"], "host")
         self.assertEqual(latest.status()["written_source"], "host")
 
+    def test_pattern_fallback_updates_the_preview(self):
+        latest = bridge.Latest()
+        latest.publish(b"HOST", source="host")
+        latest.publish(b"PATTERN", source="pattern", written=True)
+        self.assertEqual(latest.snapshot(), b"PATTERN")
+        self.assertEqual(latest.status()["source"], "pattern")
+        self.assertEqual(latest.status()["written_source"], "pattern")
+
     def test_status_distinguishes_host_frames_from_the_test_pattern(self):
         latest = bridge.Latest()
         self.assertEqual(latest.status()["source"], "none")

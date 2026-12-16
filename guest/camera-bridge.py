@@ -82,6 +82,11 @@ class Latest:
     def publish(self, data, source="host", written=False):
         with self.lock:
             now = time.monotonic()
+            if written and source == "pattern":
+                # A fallback frame is current, unlike an older queued host
+                # frame completing after newer network previews arrived.
+                self.data = data
+                self.source = source
             if not written:
                 self.data = data
                 self.source = source
@@ -98,7 +103,7 @@ class Latest:
                     self.host_writes += 1
                 elif source == "pattern":
                     self.pattern_writes += 1
-        if not written:
+        if not written or source == "pattern":
             self.arrived.set()
 
     def snapshot(self):

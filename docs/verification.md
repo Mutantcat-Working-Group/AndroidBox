@@ -1817,8 +1817,9 @@ Bridge status now separates network receipt from encoder delivery. A complete
 JPEG arriving over TCP still updates the preview immediately, but
 `written_source`, `host_writes`, `pattern_writes`, and the last host-write
 timestamps advance only after ffmpeg accepts the frame. Encoder completion no
-longer republishes an older queued frame over newer network-preview data, so a
-slow encoder cannot make the client preview move backward. `camera_report.py`
+longer republishes an older queued host frame over newer network-preview data,
+so a slow encoder cannot make the client preview move backward; pattern
+fallback still replaces a disconnected host preview. `camera_report.py`
 uses epoch-formatted logcat timestamps and requires a provider frame/result
 after that host write; a recent TCP frame plus a historical provider line is
 no longer accepted as webcam end-to-end evidence, and a stale failure line no
@@ -1840,8 +1841,8 @@ become a silent buffer-only result.
 
 Verification for this round:
 
-- Full unittest suite: 595 tests, OK (one skipped).
-- Camera/bridge/report/HAL/packaging suites: 165 tests, OK.
+- Full unittest suite: 596 tests, OK (one skipped).
+- Camera/bridge/report/HAL/packaging suites: 166 tests, OK.
 - NDK r26c HAL build: exit 0, no reported warnings; selected revision
   `26.2.11394342`. The final binary is ELF64 AArch64, 793,080 bytes, SHA-256
   `afcae286cf3380e26288943fec5d46d7b99e42c4c0198f6e7184b928699b14aa`.
