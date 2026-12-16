@@ -124,11 +124,15 @@ jobs:
             images: x86_64
     runs-on: ${{ matrix.os }}
     # A packaging run that bundles QEMU, the Android image disk and the Qt
-    # application takes about twelve minutes on an Apple Silicon runner, but the
-    # same job on the Intel macOS image has twice been cancelled at exactly
-    # sixty-one minutes - the old ceiling here - without printing an error. The
-    # budget is raised rather than left to kill a build that is merely slow.
-    timeout-minutes: 150
+    # application takes about twelve minutes on an Apple Silicon runner. The Intel
+    # macOS leg was twice cancelled at exactly sixty-one minutes, and watching the
+    # job afterwards showed why: it never reached the packaging steps, because
+    # Homebrew has no QEMU bottle for that image and compiles QEMU from source for
+    # hours. A job like that is not slow, it is stuck, and while it is stuck it
+    # holds this workflow's concurrency group - so every later dispatch waits
+    # behind it. It gets a shorter leash than the legs that finish; if Homebrew
+    # ever publishes a bottle for that image, twelve minutes is enough.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 45 || 150 }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -165,7 +169,11 @@ jobs:
               echo 'ANDROIDBOX_QEMU_PREFIX=/usr' >> "$GITHUB_ENV"
               ;;
             macOS)
-              brew install qemu
+              # The update and cleanup passes cost more than the install they
+              # precede on a runner that starts clean, and on the Intel image the
+              # install itself is a source build; there is no reason to make it
+              # longer.
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install qemu
               echo "ANDROIDBOX_QEMU_PREFIX=$(brew --prefix qemu)" >> "$GITHUB_ENV"
               ;;
             Windows)
