@@ -113,6 +113,29 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertIn("$camera_preview_note", script,
                       "fallback diagnostics must not claim a webcam preview when the bridge is off")
 
+    def test_vivid_format_is_reapplied_before_android_boots(self):
+        guest = ROOT / "guest"
+        service = (guest / "camera-vivid-format.service").read_text(encoding="utf-8")
+        formatter = guest / "camera-vivid-format.sh"
+        script = formatter.read_text(encoding="utf-8")
+        self.assertTrue(formatter.stat().st_mode & 0o111,
+                        "the boot-time formatter must be installed executable")
+        self.assertIn("Type=oneshot", service)
+        self.assertIn("After=systemd-udev-settle.service", service)
+        self.assertIn("Wants=systemd-udev-settle.service", service)
+        self.assertIn("Before=androidbox-container.service", service)
+        self.assertIn("ExecStart=/usr/local/bin/androidbox-camera-vivid-format", service)
+        self.assertIn('grep -q "Video Capture"', script)
+        self.assertIn('grep -q "vivid"', script)
+        self.assertIn("pixelformat=YU12", script)
+        provision = PROVISION.read_text(encoding="utf-8")
+        self.assertIn("guest/camera-vivid-format.sh", provision)
+        self.assertIn("install -m 0755", provision)
+        self.assertIn("/usr/local/bin/androidbox-camera-vivid-format", provision)
+        self.assertIn("guest/camera-vivid-format.service", provision)
+        self.assertIn("systemctl enable androidbox-camera-vivid-format.service", provision)
+        self.assertIn("systemctl disable androidbox-camera-vivid-format.service", provision)
+
     def test_session_fills_the_buffers_the_framework_attaches(self):
         """The HAL stays off the HAL buffer manager, and that has to be explicit.
 
@@ -994,7 +1017,8 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertIn("reportStreamFlush", header)
         body = session.split("bool CameraDeviceSession::reportStreamFlush(", 1)[1]
         body = body.split("\nvoid CameraDeviceSession::", 1)[0]
-        self.assertIn("reportBufferError", body)
+        self.assertNotIn("reportBufferError", body,
+                         "a later whole-request failure must not follow an ERROR_BUFFER notify")
         self.assertIn("errorBuffer", body)
         self.assertIn("processCaptureResult", body)
         worker = session.split("void CameraDeviceSession::workerLoop()", 1)[1]

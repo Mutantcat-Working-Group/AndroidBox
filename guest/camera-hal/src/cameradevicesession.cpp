@@ -1244,11 +1244,10 @@ bool CameraDeviceSession::reportStreamFlush(PendingRequest& request, bool forDel
         return !flushed.empty();
     }
 
-    // ERROR_BUFFER tells the framework that this stream's buffer was discarded
-    // by signalStreamFlush without failing the request's other outputs.
-    for (const auto& attached : flushed) {
-        reportBufferError(request, attached.first);
-    }
+    // ICameraDeviceCallback.aidl allows an unfillable output to be returned as
+    // STATUS_ERROR without an ERROR_BUFFER notify. That matters here: if the
+    // rest of the request later fails, ERROR_REQUEST must not be preceded by
+    // individual ERROR_BUFFER notifications for the same frame.
     ::aidl::android::hardware::camera::device::CaptureResult result;
     result.frameNumber = request.frameNumber;
     result.partialResult = 0;

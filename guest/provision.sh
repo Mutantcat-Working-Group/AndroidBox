@@ -202,6 +202,8 @@ install -m 0644 "$source_dir/guest/net-portal.py" /usr/local/lib/androidbox/net-
 install -m 0644 "$source_dir/guest/net-portal.service" /etc/systemd/system/androidbox-net-portal.service
 install -m 0644 "$source_dir/guest/camera-bridge.py" /usr/local/lib/androidbox/camera-bridge.py
 install -m 0644 "$source_dir/guest/camera-bridge.service" /etc/systemd/system/androidbox-camera-bridge.service
+install -m 0755 "$source_dir/guest/camera-vivid-format.sh" /usr/local/bin/androidbox-camera-vivid-format
+install -m 0644 "$source_dir/guest/camera-vivid-format.service" /etc/systemd/system/androidbox-camera-vivid-format.service
 if [[ $camera_bridge == 1 && $camera_device != /dev/video0 ]]; then
     sed -i "s#/dev/video0#$camera_device#" /etc/systemd/system/androidbox-camera-bridge.service
 fi
@@ -337,5 +339,12 @@ if [[ $camera_bridge == 1 ]]; then
     systemctl enable androidbox-camera-bridge.service
 else
     systemctl disable androidbox-camera-bridge.service
+fi
+if [[ -n $camera_device && $camera_bridge == 0 ]]; then
+    # vivid's S_FMT state is volatile. Reapply YU12 on every boot before the
+    # Android container (and therefore the camera provider) starts.
+    systemctl enable androidbox-camera-vivid-format.service
+else
+    systemctl disable androidbox-camera-vivid-format.service
 fi
 echo "Guest provisioned. Reboot this VM; first Android boot may take several minutes."

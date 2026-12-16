@@ -1,0 +1,13 @@
+[Unit]
+Description=Configure the vivid camera capture format for AndroidBox
+Wants=systemd-udev-settle.service
+After=systemd-udev-settle.service
+Before=androidbox-container.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/androidbox-camera-vivid-format
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

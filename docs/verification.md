@@ -1805,7 +1805,10 @@ must also establish and verify `YU12` before the provider is installed. Vivid
 keeps its own generator and explicitly disables the webcam bridge, so ffmpeg
 cannot be pointed at a capture-only node. Re-provisioning removes stale
 loopback module options, disables an old bridge service, and removes an old
-provider overlay when no usable capture node remains.
+provider overlay when no usable capture node remains. Because the seed always
+reboots after provisioning and vivid forgets `S_FMT`, an enabled oneshot now
+reapplies and verifies YU12 after udev settles and before the Android container
+starts. That unit is enabled only for the vivid fallback.
 
 Bridge status now separates network receipt from encoder delivery. A complete
 JPEG arriving over TCP still updates the preview immediately, but
@@ -1818,8 +1821,10 @@ failure now exits nonzero so systemd's `Restart=on-failure` can recover it.
 
 `signalStreamFlush()` now records failure per designated stream instead of
 failing every output in a multi-stream request. The worker returns only the
-targeted buffers as `ERROR_BUFFER`/ERROR, keeps the other buffers inflight,
-and delivers their normal metadata and frame result. A whole-request
+targeted buffers as ERROR without an individual `ERROR_BUFFER` notification,
+keeps the other buffers inflight, and delivers their normal metadata and frame
+result. This avoids sending `ERROR_BUFFER` before a later whole-request
+`ERROR_REQUEST`, which the callback contract forbids. A whole-request
 `ERROR_REQUEST` is reserved for flush/close/queue pressure or a signal that
 targets every output. The worker also retries a cancelled wait instead of
 mistaking a stream flush for frame starvation, and atomically commits a
@@ -1829,11 +1834,11 @@ become a silent buffer-only result.
 
 Verification for this round:
 
-- Full unittest suite: 593 tests, OK (one skipped).
-- Camera/bridge/report/HAL/packaging suites: 163 tests, OK.
+- Full unittest suite: 594 tests, OK (one skipped).
+- Camera/bridge/report/HAL/packaging suites: 164 tests, OK.
 - NDK r26c HAL build: exit 0, no reported warnings; selected revision
-  `26.2.11394342`. The final binary is ELF64 AArch64, 793,144 bytes, SHA-256
-  `6135078322a99774476a34adc2b59f519f9f2e46c878afdb69bd4fcab84df848`.
+  `26.2.11394342`. The final binary is ELF64 AArch64, 793,080 bytes, SHA-256
+  `afcae286cf3380e26288943fec5d46d7b99e42c4c0198f6e7184b928699b14aa`.
 - Ruff, Python compilation, `bash -n`, and `git diff --check`: clean.
 
 No guest was booted. End-to-end acceptance still requires `dumpsys media.camera`
