@@ -86,7 +86,8 @@ CameraDevice::CameraDevice(std::string videoDevice) : videoDevice_(std::move(vid
     // There is no logical camera behind this device, so there are no physical
     // cameras to describe.
     _aidl_return->metadata.clear();
-    return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    return ::ndk::ScopedAStatus::fromServiceSpecificError(
+            static_cast<int32_t>(aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
 }
 
 ::ndk::ScopedAStatus CameraDevice::getResourceCost(
@@ -147,21 +148,29 @@ CameraDevice::CameraDevice(std::string videoDevice) : videoDevice_(std::move(vid
                 _aidl_return) {
     // Injection is for testing the framework itself; there is nothing to inject.
     _aidl_return->reset();
-    return ::ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+    return ::ndk::ScopedAStatus::fromServiceSpecificError(
+            static_cast<int32_t>(
+                    aidl::android::hardware::camera::common::Status::OPERATION_NOT_SUPPORTED));
 }
 
 ::ndk::ScopedAStatus CameraDevice::setTorchMode(bool /*in_on*/) {
     // A webcam has no torch.
-    return ::ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+    return ::ndk::ScopedAStatus::fromServiceSpecificError(
+            static_cast<int32_t>(
+                    aidl::android::hardware::camera::common::Status::OPERATION_NOT_SUPPORTED));
 }
 
 ::ndk::ScopedAStatus CameraDevice::turnOnTorchWithStrengthLevel(int32_t /*in_torchStrength*/) {
-    return ::ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+    return ::ndk::ScopedAStatus::fromServiceSpecificError(
+            static_cast<int32_t>(
+                    aidl::android::hardware::camera::common::Status::OPERATION_NOT_SUPPORTED));
 }
 
 ::ndk::ScopedAStatus CameraDevice::getTorchStrengthLevel(int32_t* _aidl_return) {
     *_aidl_return = 0;
-    return ::ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+    return ::ndk::ScopedAStatus::fromServiceSpecificError(
+            static_cast<int32_t>(
+                    aidl::android::hardware::camera::common::Status::OPERATION_NOT_SUPPORTED));
 }
 
 }  // namespace camera

@@ -1,6 +1,8 @@
 // The camera provider service the Android camera framework talks to.
 #include "cameraprovider.h"
 
+#include <aidl/android/hardware/camera/common/Status.h>
+
 #include <android/log.h>
 
 #include "cameradevice.h"
@@ -26,6 +28,13 @@ CameraProvider::CameraProvider(std::string videoDevice) : videoDevice_(std::move
 ::ndk::ScopedAStatus CameraProvider::setCallback(
         const std::shared_ptr<
                 aidl::android::hardware::camera::provider::ICameraProviderCallback>& in_callback) {
+    if (in_callback == nullptr) {
+        // The framework supplies a non-null callback; a null one cannot carry
+        // the PRESENT notification this provider relies on to be discovered.
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                static_cast<int32_t>(
+                        aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     callback_ = in_callback;
     deviceAnnounced_ = false;
@@ -73,14 +82,18 @@ void CameraProvider::announceDevice() {
     if (in_cameraDeviceName.rfind("device@", 0) != 0) {
         logInfo("ignoring a request for unknown camera %s", in_cameraDeviceName.c_str());
         _aidl_return->reset();
-        return ::ndk::ScopedAStatus::ok();
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                static_cast<int32_t>(
+                        aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
     }
     const size_t slash = in_cameraDeviceName.find('/');
     if (slash == std::string::npos ||
         in_cameraDeviceName.compare(slash + 1, std::string::npos, kDeviceSuffix) != 0) {
         logInfo("ignoring a request for unknown camera %s", in_cameraDeviceName.c_str());
         _aidl_return->reset();
-        return ::ndk::ScopedAStatus::ok();
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                static_cast<int32_t>(
+                        aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
     }
     std::lock_guard<std::mutex> lock(mutex_);
     if (device_ == nullptr) {

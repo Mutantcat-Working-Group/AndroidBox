@@ -429,6 +429,34 @@ class CameraHalDeployTests(unittest.TestCase):
                       "the previous configuration's queue has to be taken, not left behind")
         self.assertIn("reportRequestError(request, -1)", configure)
 
+    def test_errors_use_the_camera_service_status_codes(self):
+        """The camera HAL contract reports service-specific statuses.
+
+        A generic binder exception is not the ILLEGAL_ARGUMENT or
+        OPERATION_NOT_SUPPORTED that CameraService dispatches on; it becomes an
+        unknown failure instead of the clean error the framework expects.
+        """
+        for name in ("cameradevice.cpp", "cameradevicesession.cpp", "cameraprovider.cpp"):
+            source = (HAL / "src" / name).read_text(encoding="utf-8")
+            self.assertNotIn("fromExceptionCode", source,
+                             f"{name} still returns a generic binder exception")
+
+    def test_an_unknown_device_name_is_an_argument_error(self):
+        """An empty interface is not an answer to "give me this camera".
+
+        The provider contract requires ILLEGAL_ARGUMENT for a name it does not
+        know, including one left over from a device that was unplugged. Returning
+        success with a null interface makes the framework believe a camera exists
+        and leaves it with nothing it can call.
+        """
+        provider = (HAL / "src" / "cameraprovider.cpp").read_text(encoding="utf-8")
+        lookup = provider.split("CameraProvider::getCameraDeviceInterface(", 1)[1]
+        lookup = lookup.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertEqual(lookup.count("Status::ILLEGAL_ARGUMENT"), 2,
+                         "both the bad prefix and the unknown id must be argument errors")
+        self.assertEqual(lookup.count("return ::ndk::ScopedAStatus::ok();"), 1,
+                         "only the known device may return success")
+
     def test_a_request_without_targets_gets_a_result_not_fake_buffer_errors(self):
         """A targetless request runs 3A; it does not ask for any stream's buffer.
 
@@ -477,6 +505,10 @@ class CameraHalDeployTests(unittest.TestCase):
         listing = listing.split("::ndk::ScopedAStatus ", 1)[0]
         self.assertIn("_aidl_return->clear()", listing)
         self.assertIn("CameraDeviceStatus::PRESENT", provider)
+        setter = provider.split("CameraProvider::setCallback(", 1)[1]
+        setter = setter.split("\nvoid CameraProvider::", 1)[0]
+        self.assertIn("in_callback == nullptr", setter)
+        self.assertIn("Status::ILLEGAL_ARGUMENT", setter)
 
     def test_a_photograph_is_stored_the_way_up_it_was_taken(self):
         """ANDROID_JPEG_ORIENTATION is the HAL's work, not the application's.

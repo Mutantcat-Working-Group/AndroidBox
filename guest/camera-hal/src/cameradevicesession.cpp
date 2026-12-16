@@ -290,7 +290,9 @@ CameraDeviceSession::~CameraDeviceSession() {
         const std::shared_ptr<aidl::android::hardware::camera::device::ICameraDeviceCallback>&
                 callback) {
     if (callback == nullptr) {
-        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                static_cast<int32_t>(
+                        aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
     }
     if (!frameSource_.start(videoDevice_)) {
         return ::ndk::ScopedAStatus::fromServiceSpecificError(
@@ -338,13 +340,17 @@ bool CameraDeviceSession::streamIsSupported(
         std::vector<::aidl::android::hardware::camera::device::HalStream>* _aidl_return) {
     _aidl_return->clear();
     if (in_requestedConfiguration.streams.empty()) {
-        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                static_cast<int32_t>(
+                        aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
     }
     if (in_requestedConfiguration.operationMode !=
         aidl::android::hardware::camera::device::StreamConfigurationMode::NORMAL_MODE) {
         // Constrained high speed mode needs a fixed size and frame rate this
         // camera cannot promise.
-        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                static_cast<int32_t>(
+                        aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
     }
 
     int blobStreams = 0;
@@ -355,7 +361,9 @@ bool CameraDeviceSession::streamIsSupported(
             __android_log_print(ANDROID_LOG_ERROR, kLogTag,
                                 "rejecting a %dx%d stream of format %d", requested.width,
                                 requested.height, static_cast<int32_t>(requested.format));
-            return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+            return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                static_cast<int32_t>(
+                        aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
         }
         const int32_t format = static_cast<int32_t>(requested.format);
         if (format == kHalPixelFormatBlob) {
@@ -364,7 +372,9 @@ bool CameraDeviceSession::streamIsSupported(
     }
     if (blobStreams > 1) {
         // One JPEG stream is all the encoder handles at a time.
-        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                static_cast<int32_t>(
+                        aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
     }
 
     for (const auto& requested : in_requestedConfiguration.streams) {
@@ -493,7 +503,13 @@ bool CameraDeviceSession::streamIsSupported(
         std::lock_guard<std::mutex> lock(mutex_);
         if (!configured_ || closed_ || callback_ == nullptr) {
             *_aidl_return = 0;
-            return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+            // Before configuration the request is malformed; after close the
+            // contract says only close() may still succeed.
+            const auto status = closed_ || callback_ == nullptr
+                    ? aidl::android::hardware::camera::common::Status::INTERNAL_ERROR
+                    : aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT;
+            return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                    static_cast<int32_t>(status));
         }
         for (const auto& request : in_requests) {
             PendingRequest pending;
@@ -571,7 +587,9 @@ bool CameraDeviceSession::streamIsSupported(
                 _aidl_return) {
     // Offline processing needs the HAL to keep running after the device closes.
     _aidl_return->reset();
-    return ::ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+    return ::ndk::ScopedAStatus::fromServiceSpecificError(
+            static_cast<int32_t>(
+                    aidl::android::hardware::camera::common::Status::OPERATION_NOT_SUPPORTED));
 }
 
 ::ndk::ScopedAStatus CameraDeviceSession::repeatingRequestEnd(

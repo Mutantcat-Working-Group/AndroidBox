@@ -1521,3 +1521,23 @@ requests to run 3A before a capture; the result was an `ERROR_BUFFER` for every
 stream, for buffers the framework had never submitted. Targetless requests now go
 through the normal shutter-and-metadata path with no output buffers. Both were
 checked against mutations that restore the old behavior.
+
+## Errors The Camera Service Can Actually Classify (2026-12-16)
+
+Several AIDL methods answered with a generic binder exception where the contract
+names a service-specific camera status. `getCameraDeviceInterface()` returned
+success with a null interface for an unknown name, which tells the framework a
+camera exists and leaves it holding nothing it can call; it now returns
+`ILLEGAL_ARGUMENT`, including for a device name left over from a hotplug.
+`setCallback()` now rejects a null callback the same way.
+
+The device and session methods were converted as a group: physical
+characteristics on a non-logical camera, unsupported torch/injection/offline
+operations and malformed stream configurations now return the
+`ILLEGAL_ARGUMENT` or `OPERATION_NOT_SUPPORTED` that CameraService dispatches on,
+instead of an unknown binder exception. `processCaptureRequest()` distinguishes a
+request made before configuration (`ILLEGAL_ARGUMENT`) from one made after close
+(`INTERNAL_ERROR`, the only method the contract still allows to succeed).
+
+A test keeps the AIDL-facing sources free of generic exceptions, so a future
+method cannot quietly reintroduce an error the camera service cannot classify.
