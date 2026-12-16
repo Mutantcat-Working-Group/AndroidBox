@@ -397,6 +397,23 @@ class CameraHalDeployTests(unittest.TestCase):
                                 "kHalPixelFormatYcbcr420888"):
             self.assertIn(format_constant, support)
 
+    def test_a_starved_frame_source_fails_the_whole_backlog(self):
+        """The queue has to drain at the rate the pipeline fails, not at one per second.
+
+        When no frame arrives the request being served cannot complete, and any
+        request queued behind it is going to fail in the same second. Reporting
+        one per timeout lets the framework keep submitting into a queue that
+        drains slower than it fills, until its in-flight list is full and the
+        camera app is talking to a device that stopped answering.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        timeout = session.split("if (!frameSource_.waitForFrame(frame, 1000)) {")[1]
+        branch = timeout.split("continue;")[0]
+        self.assertIn("while (!pending_.empty())", branch,
+                      "the whole backlog has to be taken, not just the request in hand")
+        self.assertIn("reportRequestError(queued, -1)", branch,
+                      "every stale request needs its own ERROR_REQUEST")
+
     def test_each_stream_reports_the_buffer_the_framework_really_allocated(self):
         """What was asked for against what was allocated, once per stream.
 

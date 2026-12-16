@@ -763,14 +763,31 @@ void CameraDeviceSession::workerLoop() {
 
         FrameSource::Frame frame;
         if (!frameSource_.waitForFrame(frame, 1000)) {
-            // Nothing has arrived from the host; report the whole request as
-            // failed so the framework can retry instead of waiting forever.
-            // The request is what never completed, not one of its buffers, and
-            // only an ERROR_REQUEST closes it in the framework's tracker.
+            // Nothing has arrived from the host. The request that was being
+            // served is what never completed, not one of its buffers, and only
+            // an ERROR_REQUEST closes it in the framework's tracker.
+            //
+            // Everything already queued is going to fail in the same second, so
+            // the backlog is failed together rather than one request per timeout:
+            // the framework keeps submitting while the queue drains at one
+            // request per second, its in-flight list fills up, and the camera app
+            // is left with a device that has stopped answering.
+            std::vector<PendingRequest> stale;
+            stale.push_back(std::move(request));
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                while (!pending_.empty()) {
+                    stale.push_back(std::move(pending_.front()));
+                    pending_.pop_front();
+                }
+            }
             __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                                "no frame arrived from %s for request %d", videoDevice_.c_str(),
-                                request.frameNumber);
-            reportRequestError(request, -1);
+                                "no frame arrived from %s; failing %zu queued request(s), last was "
+                                "%d",
+                                videoDevice_.c_str(), stale.size(), stale.front().frameNumber);
+            for (auto& queued : stale) {
+                reportRequestError(queued, -1);
+            }
             continue;
         }
 

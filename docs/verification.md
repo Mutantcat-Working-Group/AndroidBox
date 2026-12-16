@@ -1340,3 +1340,23 @@ All four are now written, and `tests/test_camera_hal.py` carries the list of
 characteristics a backward compatible camera must provide and asserts every one
 of them is written. Removing any single one fails that check; the list is the
 documentation of what the provider promises.
+
+## A Starved Frame Source Failed One Request Per Second (2026-12-16)
+
+When the loopback device has nothing to give, the worker timed out after a second
+and failed the request it was holding. Everything queued behind that request was
+going to fail in the same second anyway, but each one waited its own second for
+its own timeout. The framework keeps submitting while a queue drains at one
+request per second, so its in-flight list grows until it is full and the camera
+application is left talking to a device that has stopped answering - which looks
+like a hung camera rather than a missing frame.
+
+The timeout branch now fails the whole backlog at once, with one WARN naming the
+count and the newest frame number. `tests/test_camera_hal.py` asserts the branch
+takes the queue and reports every request in it.
+
+Also confirmed while looking: `set_permissions()` in `tools/actions/container_manager.py`
+chmods `/dev/video*` to 777 before the container session is created, so the
+provider - which runs as `system`, not as `cameraserver` - can open the loopback
+node, and `configureStreams` advertises `CPU_READ_OFTEN | CPU_WRITE_OFTEN` as the
+producer usage, which is what lets a CPU-filled buffer be locked at all.
