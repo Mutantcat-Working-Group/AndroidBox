@@ -368,14 +368,23 @@ bool CameraDeviceSession::streamIsSupported(
         _aidl_return->push_back(halStream);
     }
 
+    // Requests queued against the previous configuration describe stream ids and
+    // buffers that are about to stop existing. They are answered, not dropped:
+    // an unanswered request stays in the framework's in-flight list, and the next
+    // open of the camera is then waiting for a frame that will never be reported.
+    std::deque<PendingRequest> stale;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        stale.swap(pending_);
         streams_ = std::move(streams);
         streamConfigCounter_ = in_requestedConfiguration.streamConfigCounter;
         // A new configuration means new buffers; each stream's real layout is
         // worth logging once again.
         describedStreams_.clear();
         configured_ = true;
+    }
+    for (auto& request : stale) {
+        reportRequestError(request, -1);
     }
     return ::ndk::ScopedAStatus::ok();
 }
@@ -392,10 +401,21 @@ bool CameraDeviceSession::streamIsSupported(
     // answered, so every pending request is reported as failed before it is
     // dropped: leaving it unanswered is what makes the framework's in-flight
     // list grow without bound.
-    std::lock_guard<std::mutex> lock(mutex_);
-    while (!pending_.empty()) {
-        reportRequestError(pending_.front(), -1);
-        pending_.pop_front();
+    //
+    // The queue is emptied under the lock and answered outside it: a callback is
+    // a call into the framework, and making calls into the framework while
+    // holding the lock this session uses for its own bookkeeping is how a slow
+    // or re-entrant callback turns into a stalled session.
+    std::vector<PendingRequest> stale;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        while (!pending_.empty()) {
+            stale.push_back(std::move(pending_.front()));
+            pending_.pop_front();
+        }
+    }
+    for (auto& request : stale) {
+        reportRequestError(request, -1);
     }
     return ::ndk::ScopedAStatus::ok();
 }
@@ -439,6 +459,7 @@ bool CameraDeviceSession::streamIsSupported(
         *_aidl_return = 0;
         return ::ndk::ScopedAStatus::ok();
     }
+    std::vector<PendingRequest> dropped;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!configured_ || closed_ || callback_ == nullptr) {
@@ -471,11 +492,16 @@ bool CameraDeviceSession::streamIsSupported(
                 // waiting for a reply that never comes: camera2 grows its
                 // pending-frame list until the app runs out of heap and dies
                 // in FrameNumberTracker.updateCompletedFrameNumber, so the
-                // dropped request is reported as an error instead.
-                reportRequestError(pending_.front(), -1);
+                // dropped request is reported as an error instead - after the
+                // lock is released, since reporting is a call into the
+                // framework.
+                dropped.push_back(std::move(pending_.front()));
                 pending_.pop_front();
             }
         }
+    }
+    for (auto& request : dropped) {
+        reportRequestError(request, -1);
     }
     requestReady_.notify_all();
     *_aidl_return = static_cast<int32_t>(in_requests.size());
@@ -487,21 +513,27 @@ bool CameraDeviceSession::streamIsSupported(
     // Same contract as flush(): each request that leaves the queue because a
     // stream went away has to be answered with an error, otherwise the
     // framework keeps it in its in-flight list forever.
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (int32_t streamId : in_streamIds) {
-        for (auto it = pending_.begin(); it != pending_.end();) {
-            const bool carries = std::any_of(
-                    it->buffers.begin(), it->buffers.end(),
-                    [streamId](const std::pair<int32_t, CachedBuffer>& attached) {
-                        return attached.first == streamId;
-                    });
-            if (carries) {
-                reportRequestError(*it, streamId);
-                it = pending_.erase(it);
-            } else {
-                ++it;
+    std::vector<std::pair<PendingRequest, int32_t>> stale;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (int32_t streamId : in_streamIds) {
+            for (auto it = pending_.begin(); it != pending_.end();) {
+                const bool carries = std::any_of(
+                        it->buffers.begin(), it->buffers.end(),
+                        [streamId](const std::pair<int32_t, CachedBuffer>& attached) {
+                            return attached.first == streamId;
+                        });
+                if (carries) {
+                    stale.emplace_back(std::move(*it), streamId);
+                    it = pending_.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
+    }
+    for (auto& [request, streamId] : stale) {
+        reportRequestError(request, streamId);
     }
     return ::ndk::ScopedAStatus::ok();
 }

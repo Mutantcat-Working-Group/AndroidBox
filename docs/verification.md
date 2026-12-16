@@ -1419,3 +1419,22 @@ that goes with it.
 
 AE and AWB were already consistent: both report CONVERGED, so an application that
 waits for exposure and white balance to settle before capturing proceeds.
+
+## Requests Left Over From The Previous Configuration (2026-12-16)
+
+`configureStreams` replaced the stream table and left the queue alone. Requests
+still queued at that moment carry the ids and buffers of the configuration that
+just went away: delivered against the new table they would be matched to streams
+that no longer exist, or - worse - written into a buffer sized for the old stream
+with the geometry of the new one. They are now answered with ERROR_REQUEST, which
+is also what keeps them out of the framework's in-flight list when the camera is
+reopened.
+
+The same call sites turned up a second habit worth removing: answering those
+requests while holding the session's own mutex. `flush()`, `signalStreamFlush()`,
+`configureStreams()` and the drop-oldest path in `processCaptureRequest()` all
+reported from inside the critical section, so the session's lock waited on the
+framework. All four now empty the queue under the lock and answer it after
+releasing it, and a test asserts no `reportRequestError` call can appear inside a
+`std::lock_guard` block in those functions - checked by mutation as well as by
+passing.

@@ -414,6 +414,43 @@ class CameraHalDeployTests(unittest.TestCase):
                                 "kHalPixelFormatYcbcr420888"):
             self.assertIn(format_constant, support)
 
+    def test_a_reconfiguration_answers_the_requests_of_the_previous_one(self):
+        """Stale requests describe stream ids that are about to stop existing.
+
+        Requests still queued when the streams are replaced carry ids and buffers
+        from the old configuration. Dropping them silently leaves the framework
+        waiting for a result that never comes, which is how a camera works once
+        and shows nothing the second time it is opened. They have to be answered.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        configure = session.split("CameraDeviceSession::configureStreams(")[1]
+        configure = configure.split("CameraDeviceSession::constructDefaultRequestSettings")[0]
+        self.assertIn("stale.swap(pending_)", configure,
+                      "the previous configuration's queue has to be taken, not left behind")
+        self.assertIn("reportRequestError(request, -1)", configure)
+
+    def test_no_callback_is_made_while_the_session_lock_is_held(self):
+        """A callback is a call into the framework; it does not belong under the lock.
+
+        flush(), signalStreamFlush() and configureStreams() all answer requests
+        that are leaving the queue. Reporting each one from inside the critical
+        section makes the session's own lock wait on the framework, so a slow
+        callback stalls the worker thread that fills frames.
+        """
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        for name in ("CameraDeviceSession::flush()", "CameraDeviceSession::signalStreamFlush(",
+                     "CameraDeviceSession::configureStreams(",
+                     "CameraDeviceSession::processCaptureRequest("):
+            body = session.split(name, 1)[1]
+            body = body.split("\n::ndk::ScopedAStatus ", 1)[0]
+            lock_at = body.find("std::lock_guard<std::mutex> lock(mutex_);")
+            if lock_at < 0:
+                continue
+            # The callback may only appear after the block that holds the lock.
+            locked = body[lock_at:body.find("\n    }", lock_at)]
+            self.assertNotIn("reportRequestError", locked,
+                             f"{name} answers requests while holding the session lock")
+
     def test_a_starved_frame_source_fails_the_whole_backlog(self):
         """The queue has to drain at the rate the pipeline fails, not at one per second.
 
