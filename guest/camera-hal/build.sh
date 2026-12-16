@@ -17,7 +17,8 @@
 #     include but neither the NDK nor the build-tools ship
 #
 # Set ANDROIDBOX_HAL_SKIP_DOWNLOADS=1 to fail fast instead of downloading, and
-# ANDROID_NDK_HOME / AIDL_COMPILER to point at tools you already have.
+# ANDROID_NDK_HOME / AIDL_COMPILER to point at tools you already have. The NDK
+# must be the pinned revision below; a runner's newer SDK install is ignored.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,6 +29,7 @@ DEPS_DIR="${HERE}/.deps"
 GEN_DIR="${BUILD_DIR}/gen"
 
 NDK_VERSION="r26c"
+NDK_REVISION="26.2.11394342"
 BUILD_TOOLS_VERSION="33.0.2"
 # The AIDL stubs include <android/binder_interface_utils.h> and friends, which
 # live in the platform's optional/libbinder_ndk_cpp/ and ship in neither the NDK
@@ -54,23 +56,35 @@ LLVM_DIR="${NDK_HOME_CACHE:-}"
 # ---------------------------------------------------------------- NDK location
 ndk_clang() { echo "$1/toolchains/llvm/prebuilt/${HOST_TAG}/bin/clang++"; }
 
+ndk_revision() {
+    local properties="$1/source.properties"
+    [[ -f "${properties}" ]] || return 0
+    sed -n 's/^Pkg.Revision[[:space:]]*=[[:space:]]*//p' "${properties}" | tr -d '\r'
+}
+
+ndk_matches() {
+    local candidate="$1"
+    [[ -n "${candidate}" && -x "$(ndk_clang "${candidate}")" ]] || return 1
+    [[ "$(ndk_revision "${candidate}")" == "${NDK_REVISION}" ]]
+}
+
 find_ndk() {
     local candidate
     for candidate in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" "${NDK_DIR:-}"; do
-        if [[ -n "${candidate}" && -x "$(ndk_clang "${candidate}")" ]]; then
+        if ndk_matches "${candidate}"; then
             echo "${candidate}"
             return 0
         fi
     done
     for candidate in "${HOME}/Library/Android/sdk/ndk"/* "${HOME}/Android/Sdk/ndk"/* \
                       /opt/android-sdk/ndk/* /usr/local/lib/android/sdk/ndk/*; do
-        if [[ -x "$(ndk_clang "${candidate}")" ]]; then
+        if ndk_matches "${candidate}"; then
             echo "${candidate}"
             return 0
         fi
     done
     for candidate in "${DEPS_DIR}"/android-ndk-*; do
-        if [[ -x "$(ndk_clang "${candidate}")" ]]; then
+        if ndk_matches "${candidate}"; then
             echo "${candidate}"
             return 0
         fi
@@ -85,6 +99,9 @@ download_ndk() {
     curl -fSL --retry 3 -o "${archive}" \
         "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-${HOST_TAG%%-*}.zip" \
         || die "could not download the NDK"
+    # Never overlay a new archive on an older extraction: files removed between
+    # NDK revisions would survive and silently produce a mixed toolchain.
+    rm -rf "${DEPS_DIR}/android-ndk-${NDK_VERSION}"
     (cd "${DEPS_DIR}" && unzip -q -o "${archive}")
     find_ndk
 }
@@ -92,13 +109,13 @@ download_ndk() {
 NDK_HOME="$(find_ndk || true)"
 if [[ -z "${NDK_HOME}" ]]; then
     if [[ "${ANDROIDBOX_HAL_SKIP_DOWNLOADS:-0}" == "1" ]]; then
-        die "the Android NDK is required; set ANDROID_NDK_HOME"
+        die "Android NDK ${NDK_VERSION} (${NDK_REVISION}) is required; set ANDROID_NDK_HOME to it"
     fi
     NDK_HOME="$(download_ndk)" || die "could not obtain the Android NDK"
 fi
 CLANGXX="${NDK_HOME}/toolchains/llvm/prebuilt/${HOST_TAG}/bin/clang++"
 [[ -x "${CLANGXX}" ]] || die "no clang++ in ${NDK_HOME}"
-log "using NDK ${NDK_HOME}"
+log "using NDK ${NDK_HOME} (revision $(ndk_revision "${NDK_HOME}"))"
 
 # ------------------------------------------------------------- AIDL compiler
 find_aidl() {

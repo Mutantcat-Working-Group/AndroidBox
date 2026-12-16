@@ -35,6 +35,22 @@ class CameraHalDeployTests(unittest.TestCase):
     def test_build_script_links_the_binary_the_deploy_files_name(self):
         self.assertIn(f'OUTPUT="${{BUILD_DIR}}/{BINARY_NAME}"', self.build_script)
 
+    def test_build_uses_the_pinned_ndk_revision(self):
+        """A runner's preinstalled NDK must not silently replace the pinned toolchain."""
+        self.assertIn('NDK_VERSION="r26c"', self.build_script)
+        self.assertIn('NDK_REVISION="26.2.11394342"', self.build_script)
+        self.assertIn("source.properties", self.build_script)
+        self.assertIn("Pkg.Revision", self.build_script)
+        finder = self.build_script.split("find_ndk() {", 1)[1].split("\n}", 1)[0]
+        self.assertEqual(finder.count('if ndk_matches "${candidate}"; then'), 3,
+                         "every candidate source must be revision-checked")
+        self.assertNotIn('if [[ -x "$(ndk_clang', finder,
+                         "a candidate must not be accepted by clang path alone")
+        download = self.build_script.split("download_ndk() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn('rm -rf "${DEPS_DIR}/android-ndk-${NDK_VERSION}"', download,
+                      "a stale extraction must not contaminate the pinned NDK")
+        self.assertLess(download.index("rm -rf"), download.index("unzip"))
+
     def test_init_service_runs_the_installed_binary(self):
         service = self.rc.read_text(encoding="utf-8")
         self.assertIn(f"/vendor/bin/hw/{BINARY_NAME}", service)
@@ -826,13 +842,25 @@ class CameraHalDeployTests(unittest.TestCase):
         session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
         timeout = session.split(
             "if (!frameSource_.waitForFrame(frame, frameTimeoutMs, cancellationGeneration)) {")[1]
-        branch = timeout.split("continue;")[0]
+        branch = timeout.split("// Nothing arrived from the host.", 1)[1].split("continue;", 1)[0]
         self.assertIn("for (auto& queued : pending_)", branch,
                       "the whole backlog has to be marked, not just the request in hand")
         self.assertIn("queued.failed = true", branch,
                       "queued requests must drain without one timeout per frame")
         self.assertNotIn("reportRequestError(queued", branch,
                          "the worker must report the backlog later in FIFO order")
+
+    def test_a_cancelled_flush_does_not_fail_unrelated_backlog(self):
+        """A targeted stream flush must not turn into a whole-queue starvation error."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        worker = session.split("void CameraDeviceSession::workerLoop()", 1)[1]
+        worker = worker.split("\nvoid CameraDeviceSession::deliverFrame", 1)[0]
+        wait_failure = worker.split("if (!frameSource_.waitForFrame", 1)[1]
+        self.assertIn("failed = request->failed", wait_failure)
+        self.assertIn("if (failed)", wait_failure)
+        self.assertLess(wait_failure.index("if (failed)"),
+                        wait_failure.index("for (auto& queued : pending_)"),
+                        "an already-failed request must be returned before starving the backlog")
 
     def test_flush_quiesces_the_active_request_and_the_queue(self):
         """flush() must not return while the worker still owns a request.
@@ -898,7 +926,30 @@ class CameraHalDeployTests(unittest.TestCase):
         signal = signal.split("\n::ndk::ScopedAStatus ", 1)[0]
         self.assertIn("in_streamConfigCounter < streamConfigCounter_", signal)
         self.assertNotIn("reportRequestError", signal,
-                         "whole-request errors here would fail non-designated streams too")
+                         "direct reporting here would bypass the worker's FIFO ordering")
+
+    def test_signal_stream_flush_returns_designated_buffers_through_the_worker(self):
+        """The AIDL contract requires targeted buffers back before configureStreams."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        signal = session.split("CameraDeviceSession::signalStreamFlush(", 1)[1]
+        signal = signal.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("in_streamIds.empty()", signal)
+        self.assertIn("std::any_of", signal)
+        self.assertIn("std::find(in_streamIds.begin(), in_streamIds.end()", signal)
+        self.assertIn("attached.first) != in_streamIds.end()", signal)
+        self.assertIn("queued.failed = true", signal)
+        self.assertIn("active->failed = true", signal)
+        self.assertIn("bool signalled = false", signal)
+        self.assertIn("signalled = true", signal)
+        self.assertIn("if (signalled)", signal,
+                      "an unmatched flush must not cancel an unrelated active request")
+        self.assertIn("frameSource_.cancelWait()", signal)
+        self.assertIn("requestReady_.notify_all()", signal)
+        self.assertNotIn("reportRequestError", signal,
+                         "results must still be emitted by the worker in FIFO order")
+        self.assertLess(signal.index("in_streamConfigCounter < streamConfigCounter_"),
+                        signal.index("queued.failed = true"),
+                        "a stale signal must not fail requests from a new configuration")
 
     def test_empty_settings_repeat_the_previous_request(self):
         """CaptureRequest.aidl defines an empty settings blob as 'same as last'."""

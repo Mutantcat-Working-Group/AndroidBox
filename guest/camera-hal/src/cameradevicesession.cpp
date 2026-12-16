@@ -741,7 +741,7 @@ bool CameraDeviceSession::isClosed() {
 }
 
 ::ndk::ScopedAStatus CameraDeviceSession::signalStreamFlush(
-        const std::vector<int32_t>& /*in_streamIds*/, int32_t in_streamConfigCounter) {
+        const std::vector<int32_t>& in_streamIds, int32_t in_streamConfigCounter) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (closed_) {
         return ::ndk::ScopedAStatus::fromServiceSpecificError(
@@ -753,11 +753,40 @@ bool CameraDeviceSession::isClosed() {
     if (in_streamConfigCounter < streamConfigCounter_) {
         return ::ndk::ScopedAStatus::ok();
     }
-    // This is an optional hint. Failing whole requests here would also fail
-    // buffers on streams that are not being removed, and reporting from this
-    // thread could overtake the worker's older result. configureStreams() is the
-    // quiescence point: it drains every accepted request through the worker in
-    // FIFO order before changing the stream set.
+    if (in_streamIds.empty()) {
+        return ::ndk::ScopedAStatus::ok();
+    }
+    // CameraService waits for these buffers before it sends configureStreams().
+    // Mark every request that owns one for failure and wake the worker; it will
+    // return the buffers as ERROR in FIFO order. Reporting here would overtake an
+    // older active result, and simply waiting for configureStreams() would leave
+    // the framework waiting for buffers that have not been sent yet.
+    const auto targetsFlushedStream = [&in_streamIds](const PendingRequest& request) {
+        return std::any_of(request.buffers.begin(), request.buffers.end(),
+                           [&in_streamIds](const auto& attached) {
+                               return std::find(in_streamIds.begin(), in_streamIds.end(),
+                                                attached.first) != in_streamIds.end();
+                           });
+    };
+    bool signalled = false;
+    for (auto& queued : pending_) {
+        if (targetsFlushedStream(queued)) {
+            queued.failed = true;
+            queued.errorStreamId = -1;
+            signalled = true;
+        }
+    }
+    for (const auto& active : activeRequests_) {
+        if (targetsFlushedStream(*active)) {
+            active->failed = true;
+            active->errorStreamId = -1;
+            signalled = true;
+        }
+    }
+    if (signalled) {
+        frameSource_.cancelWait();
+        requestReady_.notify_all();
+    }
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -1221,6 +1250,19 @@ void CameraDeviceSession::workerLoop() {
                                                         : kInitialFrameTimeoutMs;
         startupFrameWaitDone_ = true;
         if (!frameSource_.waitForFrame(frame, frameTimeoutMs, cancellationGeneration)) {
+            // A stream flush or close may have cancelled this wait deliberately.
+            // Return only the requests it marked; treating that cancellation as
+            // starvation would also fail unrelated streams in the backlog.
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                failed = request->failed;
+                errorStreamId = request->errorStreamId;
+            }
+            if (failed) {
+                reportRequestError(*request, errorStreamId);
+                finishActive(request);
+                continue;
+            }
             // Nothing arrived from the host. Fail this request and mark the
             // backlog so the worker drains it without one timeout per frame.
             {

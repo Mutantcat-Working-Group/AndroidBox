@@ -1712,3 +1712,37 @@ Verification for this round:
 No guest was booted. The clean local DMG remains the macOS test artifact until
 GitHub hands the arm64 job a runner. End-to-end acceptance still requires
 `dumpsys media.camera` enumeration and frames in a real camera application.
+
+## Stream Flush Contract And Reproducible NDK Selection (2026-12-16)
+
+A fresh result-contract audit found that `signalStreamFlush()` only checked the
+configuration generation and then returned. The checked-in AIDL contract requires
+the HAL to return every buffer for the designated streams promptly, before
+CameraService sends `configureStreams()`. The session now marks requests that own
+a designated stream for failure and wakes the worker, which returns their buffers
+as ERROR through the normal FIFO result path. Empty, stale, and unmatched signals
+do not cancel unrelated requests. A cancelled flush wait is also distinguished
+from genuine frame starvation, so it no longer fails an unrelated backlog.
+
+The same round audited the actual CI toolchain. The aarch64 image log showed the
+runner's preinstalled NDK `27.3.13750724`, while the local build used the intended
+r26c archive, whose `source.properties` revision is `26.2.11394342` (the revision
+Google's repository metadata associates with `android-ndk-r26c-*.zip`). The build
+now accepts only that exact revision, ignores newer SDK installations, removes a
+stale extraction before unpacking, and logs the selected revision. A synthetic
+r27 override was rejected and the pinned r26c build completed successfully.
+
+Verification for this round:
+
+- Full unittest suite: 562 tests, OK (one skipped).
+- Camera host/contract tests: 84 tests, OK.
+- NDK r26c HAL build: exit 0, no reported warnings; selected revision
+  `26.2.11394342`.
+- Mismatched NDK override check: r27 candidate skipped, pinned r26c selected.
+- Ruff: no findings.
+- GitHub desktop workflow `49726981436`: `validate`, both image builds, and the
+  Ubuntu aarch64 desktop build passed; the macOS arm64 build was again cancelled
+  before acquiring a runner.
+
+No guest was booted. End-to-end acceptance still requires `dumpsys media.camera`
+enumeration and frames in a real camera application.
