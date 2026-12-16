@@ -429,6 +429,30 @@ class CameraHalDeployTests(unittest.TestCase):
                       "the previous configuration's queue has to be taken, not left behind")
         self.assertIn("reportRequestError(request, -1)", configure)
 
+    def test_a_stream_that_ends_on_its_own_is_reconnected(self):
+        """The bridge restarting its encoder closes the node under the reader.
+
+        The descriptors the frame thread was reading from are gone at that point.
+        A worker that simply returns leaves the session alive but never fills
+        another buffer, so the preview stays black until the application closes
+        and reopens the camera - while the writer is healthy again and nobody is
+        reading it.
+        """
+        source = (HAL / "src" / "framesource.cpp").read_text(encoding="utf-8")
+        worker = source.split("void FrameSource::run() {", 1)[1]
+        worker = worker.split("void FrameSource::pump() {", 1)[0]
+        self.assertIn("pump();", worker, "the worker has to pump, not read frames inline")
+        self.assertIn("disconnect();", worker)
+        # The reconnect attempt comes after the stream is torn down, not before:
+        # reconnecting while the old descriptors are still held is the state the
+        # loopback device refuses to give out again.
+        self.assertLess(worker.index("disconnect();"), worker.index("if (!connect())"),
+                        "the stream has to be torn down before it is reconnected")
+        # A failed reconnect has to wait before trying again, or a node that is
+        # still away becomes a busy loop in a vendor process.
+        failed = worker.split("if (!connect())", 1)[1].split("\n        }", 1)[0]
+        self.assertIn("usleep", failed, "a failed reconnect has to wait before retrying")
+
     def test_no_callback_is_made_while_the_session_lock_is_held(self):
         """A callback is a call into the framework; it does not belong under the lock.
 

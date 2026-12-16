@@ -1438,3 +1438,19 @@ framework. All four now empty the queue under the lock and answer it after
 releasing it, and a test asserts no `reportRequestError` call can appear inside a
 `std::lock_guard` block in those functions - checked by mutation as well as by
 passing.
+
+## A Stream That Ended Was Never Reconnected (2026-12-16)
+
+The frame worker left its loop on the first `DQBUF`, `QBUF` or `poll` failure and
+returned. Nothing restarted it. The loopback device is torn down and recreated
+whenever the bridge restarts its encoder - which happens every time it reconnects
+to the host - so the reader was left holding descriptors for a node that no longer
+existed, the session stayed alive, and the preview stayed black until the
+application closed and reopened the camera. The writer was healthy again by then
+with nobody reading it, so nothing in the log pointed at the cause.
+
+The worker now pumps, tears the stream down, waits a second and reconnects, and
+says so in the log. A failed reconnect waits before trying again rather than
+spinning in a vendor process. The test asserts the order - disconnect before
+connect - and that the failure path waits, and was checked against a mutation
+that removes the reconnect and one that retries without waiting.

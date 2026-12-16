@@ -54,6 +54,13 @@ public:
 
 private:
     void run();
+    // Opens the node, remembers the format its writer chose and starts the
+    // stream; disconnect() undoes it. Both are used by start() and by the worker
+    // when a stream that ended on its own is reconnected.
+    bool connect();
+    void disconnect();
+    // Reads frames until the stream ends; the worker decides what to do next.
+    void pump();
     bool setupBuffers();
     void teardownBuffers();
     bool queryFormat();

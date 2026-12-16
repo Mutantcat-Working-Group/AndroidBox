@@ -25,6 +25,11 @@ constexpr int kMaxFrameBytes = 32u << 20;  // Sanity cap for 8192x8192 YUV.
 // bridge writes a test pattern within a few seconds of starting, so a longer
 // wait than that means there is no writer at all.
 constexpr int kFormatWaitMs = 30000;
+// How long to wait before reconnecting a stream that ended on its own: long
+// enough that a writer mid-restart is not hammered, short enough that the
+// preview comes back without the application noticing.
+constexpr int kReconnectSliceMs = 100;
+constexpr int kReconnectSlices = 10;
 
 void logError(const char* what) {
     __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera", "%s: %s", what, strerror(errno));
@@ -57,7 +62,20 @@ FrameSource::~FrameSource() {
 
 bool FrameSource::start(const std::string& device) {
     device_ = device;
-    fd_ = open(device.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (!connect()) {
+        return false;
+    }
+    const uint32_t width = frame_.width;
+    const uint32_t height = frame_.height;
+    running_ = true;
+    thread_ = std::thread([this] { run(); });
+    __android_log_print(ANDROID_LOG_INFO, "androidbox-camera", "streaming %ux%u from %s", width,
+                        height, device.c_str());
+    return true;
+}
+
+bool FrameSource::connect() {
+    fd_ = open(device_.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) {
         logError("cannot open the loopback camera");
         return false;
@@ -65,20 +83,17 @@ bool FrameSource::start(const std::string& device) {
     struct v4l2_capability capability = {};
     if (ioctl(fd_, VIDIOC_QUERYCAP, &capability) < 0) {
         logError("the loopback camera has no V4L2 capabilities");
-        close(fd_);
-        fd_ = -1;
+        disconnect();
         return false;
     }
     if ((capability.capabilities & V4L2_CAP_VIDEO_CAPTURE) == 0) {
         __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
                             "the loopback camera does not capture");
-        close(fd_);
-        fd_ = -1;
+        disconnect();
         return false;
     }
     if (!queryFormat()) {
-        close(fd_);
-        fd_ = -1;
+        disconnect();
         return false;
     }
     {
@@ -91,15 +106,18 @@ bool FrameSource::start(const std::string& device) {
         }
     }
     if (!setupBuffers()) {
-        close(fd_);
-        fd_ = -1;
+        disconnect();
         return false;
     }
-    running_ = true;
-    thread_ = std::thread([this] { run(); });
-    __android_log_print(ANDROID_LOG_INFO, "androidbox-camera",
-                        "streaming %ux%u from %s", frame_.width, frame_.height, device.c_str());
     return true;
+}
+
+void FrameSource::disconnect() {
+    teardownBuffers();
+    if (fd_ >= 0) {
+        close(fd_);
+        fd_ = -1;
+    }
 }
 
 void FrameSource::stop() {
@@ -108,11 +126,7 @@ void FrameSource::stop() {
     if (thread_.joinable()) {
         thread_.join();
     }
-    teardownBuffers();
-    if (fd_ >= 0) {
-        close(fd_);
-        fd_ = -1;
-    }
+    disconnect();
 }
 
 bool FrameSource::queryFormat() {
@@ -231,9 +245,51 @@ void FrameSource::teardownBuffers() {
 }
 
 void FrameSource::run() {
-    uint32_t lastWidth = frame_.width;
-    uint32_t lastHeight = frame_.height;
-    uint32_t lastFourcc = frame_.fourcc;
+    while (running_) {
+        pump();
+        if (!running_) {
+            break;
+        }
+        // The stream ended without anyone asking it to. The usual cause is the
+        // bridge restarting its encoder, which closes and reopens the loopback
+        // device: the descriptors this thread was reading from are gone, and the
+        // application would keep a black preview until it closed and reopened the
+        // camera. Reconnecting keeps the session alive across that.
+        __android_log_print(ANDROID_LOG_WARN, "androidbox-camera",
+                            "the loopback camera stream ended; reconnecting");
+        disconnect();
+        for (int slice = 0; running_ && slice < kReconnectSlices; ++slice) {
+            usleep(kReconnectSliceMs * 1000);
+        }
+        if (!running_) {
+            break;
+        }
+        if (!connect()) {
+            // The device is still away. Try again rather than leaving the thread
+            // dead, but keep the wait between attempts so a missing node does not
+            // turn into a busy loop.
+            for (int slice = 0; running_ && slice < kReconnectSlices; ++slice) {
+                usleep(kReconnectSliceMs * 1000);
+            }
+            continue;
+        }
+        __android_log_print(ANDROID_LOG_INFO, "androidbox-camera",
+                            "reconnected to %s at %ux%u", device_.c_str(), width(), height());
+    }
+    running_ = false;
+    frameReady_.notify_all();
+}
+
+void FrameSource::pump() {
+    uint32_t lastWidth = 0;
+    uint32_t lastHeight = 0;
+    uint32_t lastFourcc = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        lastWidth = frame_.width;
+        lastHeight = frame_.height;
+        lastFourcc = frame_.fourcc;
+    }
     while (running_) {
         struct pollfd descriptor = {};
         descriptor.fd = fd_;
@@ -309,8 +365,6 @@ void FrameSource::run() {
             break;
         }
     }
-    running_ = false;
-    frameReady_.notify_all();
 }
 
 bool FrameSource::waitForFrame(Frame& out, int timeoutMs) {
