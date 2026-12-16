@@ -253,6 +253,15 @@ def verdict(report: str) -> list[str]:
                 "given none: check that the init service started and that its manifest is in "
                 "/vendor/etc/vintf/manifest."]
 
+    # A failure line from earlier in the 400-line window must not override a
+    # later provider result that is correlated with a recent host write.
+    if recent_returned:
+        return ["recent host writes reached the provider and were returned to CameraService; "
+                "a visible preview in the camera app completes the end-to-end check."]
+    if recent_frame:
+        return ["recent host writes reached the provider; a visible preview in the camera "
+                "app completes the end-to-end check."]
+
     if "no frame arrived from" in log:
         return ["a device exists but no frame reached the provider: camera-bridge.service is "
                 "either stopped or has nothing to write to /dev/video0."]
@@ -263,18 +272,12 @@ def verdict(report: str) -> list[str]:
         return ["the provider refused a stream configuration: the app asked for a format or size "
                 "it does not advertise, and the log line names which."]
     if "returned " in log and "buffers" in log and "returned 0 buffers" not in log:
-        if recent_returned:
-            return ["recent host writes reached the provider and were returned to CameraService; "
-                    "a visible preview in the camera app completes the end-to-end check."]
         if bridge_source == "pattern":
             return ["the provider returned buffers, but the bridge reports the test pattern only; "
                     "this proves the HAL path, not webcam end-to-end delivery."]
         return ["the provider returned buffers to CameraService, but host source not established "
                 "by this report; check the bridge status or pass --preview-port."]
     if "got a" in log and "frame" in log:
-        if recent_frame:
-            return ["recent host writes reached the provider; a visible preview in the camera "
-                    "app completes the end-to-end check."]
         if bridge_source == "pattern":
             return ["the provider saw frames, but the bridge reports the test pattern only; this "
                     "proves the HAL path, not webcam end-to-end delivery."]

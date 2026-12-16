@@ -144,6 +144,14 @@ class LatestFrameTests(unittest.TestCase):
         threading.Timer(0.05, lambda: latest.publish(b"hello")).start()
         self.assertEqual(latest.take(1.0), b"hello")
 
+    def test_encoder_writes_do_not_replace_newer_preview_frames(self):
+        latest = bridge.Latest()
+        latest.publish(b"new-preview", source="host")
+        latest.publish(b"older-queued", source="host", written=True)
+        self.assertEqual(latest.snapshot(), b"new-preview")
+        self.assertEqual(latest.status()["source"], "host")
+        self.assertEqual(latest.status()["written_source"], "host")
+
     def test_status_distinguishes_host_frames_from_the_test_pattern(self):
         latest = bridge.Latest()
         self.assertEqual(latest.status()["source"], "none")
@@ -397,6 +405,7 @@ class EncoderFallbackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             pattern = Path(directory) / "camera-pattern.jpg"
             pattern.write_bytes(b"PATTERN")
+            self.latest.publish(pattern.read_bytes(), source="pattern")
             encoder = bridge.Encoder("/dev/video0", self.frames, self.latest)
             self.addCleanup(encoder.close)
             with patch.object(bridge, "STILL_PATTERN", pattern), \

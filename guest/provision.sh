@@ -97,6 +97,12 @@ select_capture_node() {
     done
     return 1
 }
+# Module parameters apply only when v4l2loopback is loaded. A re-provision must
+# unload a previous instance first; otherwise modprobe succeeds without applying
+# exclusive_caps/card_label and the stale node can make us remove a working HAL.
+systemctl stop androidbox-camera-bridge.service 2>/dev/null || true
+systemctl stop androidbox-container.service 2>/dev/null || true
+modprobe -r v4l2loopback 2>/dev/null || true
 if modprobe v4l2loopback video_nr=0 card_label="AndroidBox Camera" exclusive_caps=0 max_buffers=2; then
     cat > /etc/modprobe.d/androidbox-video.conf <<'EOF'
 options v4l2loopback video_nr=0 card_label="AndroidBox Camera" exclusive_caps=0 max_buffers=2

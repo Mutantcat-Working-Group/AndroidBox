@@ -112,6 +112,15 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertIn("camera_preview_note=", script)
         self.assertIn("$camera_preview_note", script,
                       "fallback diagnostics must not claim a webcam preview when the bridge is off")
+        self.assertIn("modprobe -r v4l2loopback", script,
+                      "module options only apply when v4l2loopback is actually reloaded")
+        self.assertLess(script.index("modprobe -r v4l2loopback"),
+                        script.index("if modprobe v4l2loopback"),
+                        "re-provisioning must unload the old module before applying new options")
+        self.assertIn("systemctl stop androidbox-container.service", script)
+        self.assertLess(script.index("systemctl stop androidbox-container.service"),
+                        script.index("modprobe -r v4l2loopback"),
+                        "the Android HAL must release the node before the module can unload")
 
     def test_vivid_format_is_reapplied_before_android_boots(self):
         guest = ROOT / "guest"

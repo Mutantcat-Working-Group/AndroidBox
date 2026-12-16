@@ -1808,16 +1808,22 @@ loopback module options, disables an old bridge service, and removes an old
 provider overlay when no usable capture node remains. Because the seed always
 reboots after provisioning and vivid forgets `S_FMT`, an enabled oneshot now
 reapplies and verifies YU12 after udev settles and before the Android container
-starts. That unit is enabled only for the vivid fallback.
+starts. That unit is enabled only for the vivid fallback. Re-provisioning also
+stops the bridge/container and unloads v4l2loopback before applying module
+options, so an already-loaded stale module cannot make setup remove a working
+provider just before the reboot that would have corrected it.
 
 Bridge status now separates network receipt from encoder delivery. A complete
 JPEG arriving over TCP still updates the preview immediately, but
 `written_source`, `host_writes`, `pattern_writes`, and the last host-write
-timestamps advance only after ffmpeg accepts the frame. `camera_report.py`
+timestamps advance only after ffmpeg accepts the frame. Encoder completion no
+longer republishes an older queued frame over newer network-preview data, so a
+slow encoder cannot make the client preview move backward. `camera_report.py`
 uses epoch-formatted logcat timestamps and requires a provider frame/result
 after that host write; a recent TCP frame plus a historical provider line is
-no longer accepted as webcam end-to-end evidence. A camera-listener bind
-failure now exits nonzero so systemd's `Restart=on-failure` can recover it.
+no longer accepted as webcam end-to-end evidence, and a stale failure line no
+longer overrides later correlated success. A camera-listener bind failure now
+exits nonzero so systemd's `Restart=on-failure` can recover it.
 
 `signalStreamFlush()` now records failure per designated stream instead of
 failing every output in a multi-stream request. The worker returns only the
@@ -1834,8 +1840,8 @@ become a silent buffer-only result.
 
 Verification for this round:
 
-- Full unittest suite: 594 tests, OK (one skipped).
-- Camera/bridge/report/HAL/packaging suites: 164 tests, OK.
+- Full unittest suite: 595 tests, OK (one skipped).
+- Camera/bridge/report/HAL/packaging suites: 165 tests, OK.
 - NDK r26c HAL build: exit 0, no reported warnings; selected revision
   `26.2.11394342`. The final binary is ELF64 AArch64, 793,080 bytes, SHA-256
   `afcae286cf3380e26288943fec5d46d7b99e42c4c0198f6e7184b928699b14aa`.

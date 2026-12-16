@@ -242,6 +242,14 @@ class CameraReportTests(unittest.TestCase):
                           "  last host write unix ms: 1700000000000",
                           log="1699999999.500 123 456 D CameraHal: request 6 returned 2 buffers"))),
                       "a provider result from before the host write is not E2E evidence")
+        self.assertIn("host writes",
+                      " ".join(report.verdict(text(
+                          "source: host\n  written source: host\n"
+                          "  last host write age seconds: 0.2\n"
+                          "  last host write unix ms: 1700000000000",
+                          log="1699999999.000 123 456 E androidbox-camera: no frame arrived from /dev/video0\n"
+                              "  1700000000.500 123 456 D CameraHal: request 7 returned 2 buffers"))),
+                      "a stale failure line must not override later correlated success")
 
     def test_the_saved_report_includes_the_conclusion(self):
         report = load()

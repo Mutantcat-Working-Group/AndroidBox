@@ -81,10 +81,10 @@ class Latest:
 
     def publish(self, data, source="host", written=False):
         with self.lock:
-            self.data = data
-            self.source = source
             now = time.monotonic()
             if not written:
+                self.data = data
+                self.source = source
                 if source == "host":
                     self.last_host_frame = now
                     self.host_frames += 1
@@ -98,7 +98,8 @@ class Latest:
                     self.host_writes += 1
                 elif source == "pattern":
                     self.pattern_writes += 1
-        self.arrived.set()
+        if not written:
+            self.arrived.set()
 
     def snapshot(self):
         with self.lock:
