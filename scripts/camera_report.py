@@ -116,6 +116,61 @@ def probe(adb: str, serial: str | None, arguments: list[str], keep: tuple[str, .
     return "\n".join(f"  {line.rstrip()}" for line in text.splitlines()) or "  (empty)"
 
 
+def section(report: str, heading: str) -> str:
+    """The body of one section, or an empty string when it is not there."""
+    marker = f"== {heading} =="
+    if marker not in report:
+        return ""
+    body = report.split(marker, 1)[1]
+    return body.split("\n== ", 1)[0]
+
+
+def verdict(report: str) -> list[str]:
+    """Turn the report into the smallest statement that is certainly true.
+
+    Nothing here guesses. Each line is decided by one fact in one section, and a
+    report that answers none of the questions says so - which is itself the useful
+    answer, because it means the guest never got far enough to have an opinion.
+    """
+    probes = [part for part in report.split("\n== ")[1:]]
+    unreachable = [part for part in probes if "the probe could not run" in part]
+    if probes and len(unreachable) == len(probes):
+        return ["adb could not reach the guest at all; start it, or pass --adb. "
+                "Nothing above came from Android."]
+
+    installed = section(report, "Camera provider installed in /vendor").lower()
+    devices = section(report, "Camera devices Android knows about")
+    log = section(report, "Provider and camera service log")
+
+    # The installed provider is one specific file; looking for the word "camera"
+    # matches the probe's own "(nothing matching)" and would hide the case.
+    if installed and "camera.provider" not in installed:
+        return ["the provider is not in /vendor: provision.sh installs it through the vendor "
+                "overlay, so either the guest was never re-provisioned or the overlay is not "
+                "mounted."]
+
+    no_device = "Number of camera devices: 0" in devices.replace(":", ": ").replace("  ", " ")
+    if no_device:
+        return ["Android has no camera device. The provider is installed but cameraservice was "
+                "given none: check that the init service started and that its manifest is in "
+                "/vendor/etc/vintf/manifest."]
+
+    if "no frame arrived from" in log:
+        return ["a device exists but no frame reached the provider: camera-bridge.service is "
+                "either stopped or has nothing to write to /dev/video0."]
+    if "cannot lock" in log or "cannot adopt a graphics buffer" in log:
+        return ["a frame reached the provider but the buffer could not be written. Check the "
+                "usage flags in the configureStreams lines against what gralloc allocated."]
+    if "not supported" in log.lower():
+        return ["the provider refused a stream configuration: the app asked for a format or size "
+                "it does not advertise, and the log line names which."]
+    if "got a" in log and "frame" in log:
+        return ["a device exists and the provider is logging delivered frames; the pipeline is "
+                "carrying data, so a black preview from here is on the app's side."]
+    return ["a device exists and nothing in the log names a failure. The report above is what "
+            "there is to go on."]
+
+
 def build_report(adb: str, serial: str | None) -> str:
     described = serial or "the only attached device"
     sections = [f"AndroidBox camera report\nadb: {adb}\nserial: {described}"]
@@ -132,6 +187,7 @@ def main(argv: list[str] | None = None) -> int:
     adb = find_adb(options.adb)
     report = build_report(adb, adb_serial(adb))
     print(report)
+    print("== Conclusion ==\n" + "\n".join(verdict(report)))
     if options.save:
         Path(options.save).write_text(report, encoding="utf-8")
         print(f"saved to {options.save}", file=sys.stderr)

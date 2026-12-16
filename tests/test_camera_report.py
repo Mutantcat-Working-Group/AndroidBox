@@ -109,6 +109,31 @@ class CameraReportTests(unittest.TestCase):
         self.assertIn("Number of camera devices: 1", text.split("== Camera provider")[0])
         self.assertIn("nothing matching", text)
 
+    def test_the_conclusion_names_the_stage_that_failed(self):
+        """Each verdict is decided by one fact, not by the absence of others."""
+        report = load()
+
+        def text(vendor="android.hardware.camera.provider@2.4-external-service",
+                 devices="Number of camera devices: 1", log="CameraHal: got a 640x480 frame"):
+            return ("AndroidBox camera report\n"
+                    f"\n== Camera devices Android knows about ==\n  {devices}\n"
+                    f"\n== Camera provider installed in /vendor ==\n  {vendor}\n"
+                    f"\n== Provider and camera service log ==\n  {log}\n")
+
+        self.assertIn("not in /vendor", " ".join(report.verdict(text(vendor="(empty)"))))
+        self.assertIn("no camera device",
+                      " ".join(report.verdict(text(devices="Number of camera devices: 0"))))
+        self.assertIn("no frame reached",
+                      " ".join(report.verdict(text(log="no frame arrived from /dev/video0"))))
+        self.assertIn("could not be written",
+                      " ".join(report.verdict(text(log="cannot lock the 3 plane graphics buffer"))))
+        self.assertIn("delivered frames", " ".join(report.verdict(text())))
+
+    def test_an_unreachable_guest_says_so_instead_of_guessing(self):
+        report = load()
+        text = report.build_report("/nonexistent/adb", None)
+        self.assertIn("adb could not reach the guest", " ".join(report.verdict(text)))
+
     def test_adb_is_found_where_the_application_keeps_it(self):
         report = load()
         self.assertEqual(report.ADB_CANDIDATES[0], SCRIPT.parent.parent / "build" / "platform-tools" / "adb")

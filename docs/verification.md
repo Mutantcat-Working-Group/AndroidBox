@@ -1380,3 +1380,25 @@ It only reads. Each probe is allowed to fail on its own - no adb, no device, no
 provider, an empty `dumpsys` - and reports why instead of raising, because the
 script is most needed when the guest is half broken. `tests/test_camera_report.py`
 drives it against a stub adb for exactly those cases.
+
+## The Report Also Says What It Means (2026-12-16)
+
+A pile of evidence still leaves the reader to decide which line explains the
+others. `scripts/camera_report.py` now ends with a conclusion built from one
+deciding fact per stage of the pipeline, in the order the pipeline can fail:
+
+- the provider is absent from `/vendor` - it is looked for by the name of the
+  file that has to be there, not by the word "camera", so the probe's own
+  "(nothing matching)" cannot be mistaken for a provider;
+- Android enumerates no device - the provider is installed but cameraservice was
+  given nothing, which points at the init service or the VINTF manifest;
+- no frame reached the provider - the loopback node is not being written;
+- a frame arrived but the buffer could not be written - the usage flags the
+  stream was configured with against what gralloc allocated;
+- a device exists and frames are being delivered - the pipeline carries data, so
+  a black preview is the application.
+
+When adb cannot reach the guest at all it says that instead of reporting five
+guesses, and when nothing in the log names a failure it says so rather than
+inventing one. Each rule is decided by one section, so the conclusion can be
+checked against the evidence above it.
