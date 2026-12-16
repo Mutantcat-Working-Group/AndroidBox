@@ -16,6 +16,7 @@ from androidbox.desktop import MainWindow, SettingsDialog
 from androidbox.bundled import verify_camera_hal, verify_images_ready, verify_runtime
 from androidbox.display import DisplayServer
 from androidbox.runtime import VMConfig, load_config, reserve_ports
+from androidbox.seed import verify_camera_seed
 
 
 def main(argv=None):
@@ -69,6 +70,7 @@ def run_self_test(argv):
         runtime = {}
         images = {}
         camera_hal = {}
+        camera_seed = {}
         started = time.monotonic()
         window.view.loadFinished.connect(lambda success: diagnostics["loads"].append(success))
 
@@ -104,6 +106,7 @@ def run_self_test(argv):
                     images.update(verify_images_ready())
                 if args.require_camera_hal:
                     camera_hal.update(verify_camera_hal())
+                    camera_seed.update(verify_camera_seed())
                 assert window.windowTitle() == "AndroidBox"
                 assert window.start_action.isEnabled()
                 assert not window.stop_action.isEnabled()
@@ -153,7 +156,7 @@ def run_self_test(argv):
             failures.append("Application exited before completing self-test")
         result = {"passed": not failures, "errors": failures, "frozen": bool(getattr(sys, "frozen", False)),
                   "diagnostics": diagnostics, "runtime": runtime, "images": images,
-                  "camera_hal": camera_hal,
+                  "camera_hal": camera_hal, "camera_seed": camera_seed,
                  "elapsed_seconds": round(time.monotonic() - started, 2)}
         if args.report:
             args.report.write_text(json.dumps(result) + "\n", encoding="utf-8")

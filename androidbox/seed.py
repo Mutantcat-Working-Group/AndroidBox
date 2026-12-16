@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 
 from . import __version__
+from .bundled import verify_camera_hal_header
 
 SEED_SUFFIX = "-seed.iso"
 SEED_LABEL = "cidata"
@@ -31,6 +32,17 @@ PAYLOAD_DIRECTORY = "androidbox"
 # Everything guest/provision.sh and its Makefile install need inside the guest.
 PAYLOAD_ENTRIES = ("Makefile", "androidbox.py", "androidbox", "data", "tools",
                    "guest", "dbus", "systemd")
+CAMERA_HAL_NAME = "android.hardware.camera.provider@2.4-external-service"
+CAMERA_PAYLOAD_ENTRIES = (
+    f"guest/camera-hal/build/{CAMERA_HAL_NAME}",
+    f"guest/camera-hal/deploy/{CAMERA_HAL_NAME}.xml",
+    f"guest/camera-hal/deploy/{CAMERA_HAL_NAME}.rc",
+    "guest/provision.sh",
+    "guest/camera-bridge.py",
+    "guest/camera-bridge.service",
+    "guest/camera-vivid-format.sh",
+    "guest/camera-vivid-format.service",
+)
 DEFAULT_PASSWORD = "androidbox"
 
 SECTOR = 2048
@@ -415,6 +427,72 @@ def seed_matches(path, arch, root=None):
         return False
     recorded = stamp.split("-", 1)[1]
     return recorded == hashlib.sha256(payload_fingerprint(root)).hexdigest()[:12]
+
+
+def verify_camera_seed(arch="aarch64", root=None):
+    """Build and inspect the seed a frozen arm64 package will hand the guest.
+
+    Checking the provider file in the app bundle is not enough: the first-boot
+    provisioner reads it from the compressed payload inside the NoCloud ISO. This
+    verifies that the ISO carries the provider, its VINTF/init files, the bridge,
+    and the vivid formatter, and that the provider is the same AArch64 binary as
+    the bundled one. It also checks that meta-data, user-data, and the version
+    file all use the same payload stamp.
+    """
+    root = Path(root) if root else payload_root()
+    with tempfile.TemporaryDirectory(prefix="androidbox-camera-seed-") as directory:
+        path = write_seed(Path(directory) / "camera-seed.iso", arch, root=root)
+        label, files = read_iso(path)
+    if label != SEED_LABEL:
+        raise ValueError(f"camera seed has the wrong volume label: {label}")
+    raw_stamp = files.get(VERSION_FILE.upper())
+    if not raw_stamp:
+        raise ValueError("camera seed has no payload stamp")
+    stamp = raw_stamp.decode("utf-8", errors="replace").strip()
+    payload = files.get(PAYLOAD_ARCHIVE.upper())
+    if not payload:
+        raise ValueError("camera seed is missing the guest payload archive")
+
+    prefix = f"{PAYLOAD_DIRECTORY}/"
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+        names = set(archive.getnames())
+        missing = [entry for entry in CAMERA_PAYLOAD_ENTRIES
+                   if prefix + entry not in names]
+        if missing:
+            raise ValueError("camera payload is missing: " + ", ".join(missing))
+        provider_name = prefix + f"guest/camera-hal/build/{CAMERA_HAL_NAME}"
+        provider = archive.extractfile(provider_name)
+        if provider is None:
+            raise ValueError("camera payload is missing: " + provider_name)
+        hal = provider.read()
+
+    source_hal = root / "guest/camera-hal/build" / CAMERA_HAL_NAME
+    if not source_hal.is_file():
+        raise ValueError("camera payload is missing: " + str(source_hal))
+    verify_camera_hal_header(hal[:20], provider_name)
+    if hashlib.sha256(hal).hexdigest() != hashlib.sha256(source_hal.read_bytes()).hexdigest():
+        raise ValueError("camera seed provider does not match the bundled provider")
+
+    meta_data = files.get("META-DATA", b"").decode("utf-8", errors="replace")
+    user_data = files.get("USER-DATA", b"").decode("utf-8", errors="replace")
+    if not meta_data.startswith(f"instance-id: androidbox-{arch}-{stamp}\n"):
+        raise ValueError("camera seed meta-data does not use the payload stamp")
+    marker = f'marker="$state/.provisioned-{stamp}"'
+    condition = f"ConditionPathExists=!/var/lib/androidbox/.provisioned-{stamp}"
+    if marker not in user_data or condition not in user_data:
+        raise ValueError("camera seed user-data does not use the payload stamp")
+
+    return {
+        "label": label,
+        "stamp": stamp,
+        "payload_bytes": len(payload),
+        "entries": len(CAMERA_PAYLOAD_ENTRIES),
+        "camera_hal": {
+            "path": str(source_hal),
+            "bytes": len(hal),
+            "sha256": hashlib.sha256(hal).hexdigest(),
+        },
+    }
 
 
 def _record_length(identifier):

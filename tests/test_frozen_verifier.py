@@ -9,13 +9,14 @@ from scripts.verify_frozen import verify
 
 
 class FrozenVerifierTests(unittest.TestCase):
-    def run_report(self, result, screenshot=True, require_runtime=False):
+    def run_report(self, result, screenshot=True, require_runtime=False, require_camera_hal=False):
         def child(command, **kwargs):
             self.assertEqual(kwargs["timeout"], 90)
             self.assertTrue(kwargs["capture_output"])
             self.assertTrue(kwargs["text"])
             self.assertNotIn("PYTHONPATH", kwargs["env"])
             self.assertEqual("--require-runtime" in command, require_runtime)
+            self.assertEqual("--require-camera-hal" in command, require_camera_hal)
             report = Path(command[command.index("--report") + 1])
             self.assertEqual(report.parent, kwargs["cwd"])
             report.write_text(json.dumps(result), encoding="utf-8")
@@ -26,7 +27,8 @@ class FrozenVerifierTests(unittest.TestCase):
             executable = Path(directory) / "AndroidBox"
             executable.touch()
             with patch("scripts.verify_frozen.subprocess.run", side_effect=child):
-                verify(executable, require_runtime=require_runtime)
+                verify(executable, require_runtime=require_runtime,
+                       require_camera_hal=require_camera_hal)
 
     def test_nonzero_exit_carries_the_child_output(self):
         def child(command, **kwargs):
@@ -49,6 +51,17 @@ class FrozenVerifierTests(unittest.TestCase):
             "qemu": {"path": "/bundle/qemu", "version": "QEMU"},
             "adb": {"path": "/bundle/adb", "version": "ADB"},
         }}, require_runtime=True)
+
+    def test_required_camera_hal_also_requires_a_verified_seed_payload(self):
+        result = {"passed": True, "frozen": True,
+                  "camera_hal": {"path": "/bundle/camera-hal"}}
+        with self.assertRaisesRegex(ValueError, "camera seed"):
+            self.run_report(result, require_camera_hal=True)
+        result["camera_seed"] = {
+            "stamp": "1.0-abc123",
+            "camera_hal": {"sha256": "abc123"},
+        }
+        self.run_report(result, require_camera_hal=True)
 
     def test_success_requires_frozen_result(self):
         self.run_report({"passed": True, "frozen": True})

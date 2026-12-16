@@ -51,8 +51,12 @@ def verify(executable, require_runtime=False, require_images=False, require_came
             raise ValueError("Frozen application did not verify its bundled runtime")
         if require_images and not result.get("images", {}).get("path"):
             raise ValueError("Frozen application did not bundle the Android image disk")
-        if require_camera_hal and not result.get("camera_hal", {}).get("path"):
-            raise ValueError("Frozen application did not bundle the external camera provider")
+        if require_camera_hal:
+            if not result.get("camera_hal", {}).get("path"):
+                raise ValueError("Frozen application did not bundle the external camera provider")
+            camera_seed = result.get("camera_seed", {})
+            if not camera_seed.get("stamp") or not camera_seed.get("camera_hal", {}).get("sha256"):
+                raise ValueError("Frozen application did not verify its camera seed payload")
     print(f"Frozen Qt/noVNC self-test passed: {executable}")
 
 

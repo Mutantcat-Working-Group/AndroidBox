@@ -1976,3 +1976,29 @@ Verification for this round:
 
 No guest was booted. These are static/compile-time contract fixes; real-app frame
 acceptance still requires the user's `camera.txt` and screenshot.
+
+## Frozen Camera Seed Verification (2026-12-16)
+
+The package verifier now checks the payload the guest actually receives, not only
+the provider file somewhere in the app bundle. `verify_camera_seed()` builds the
+NoCloud ISO from the active payload root, reads it back, and verifies that the
+compressed archive contains the AArch64 provider, its VINTF manifest and init rc,
+the provisioner, bridge, and vivid formatter. It validates the provider ELF
+machine, compares its hash with the bundled binary, and checks that meta-data,
+user-data, the first-boot marker, and the version file share one payload stamp.
+
+The frozen `--require-camera-hal` self-test now reports this as `camera_seed`, and
+`scripts/verify_frozen.py` rejects an arm64 package that does not provide a
+verified seed report.
+
+Verification for this round:
+
+- Full unittest suite: 616 tests, OK (one skipped).
+- Focused camera/bridge/report/HAL/packaging/media/seed/overlay/runtime/frozen
+  suites: 275 tests, OK.
+- Ruff, Python compilation, and `git diff --check`: clean.
+- A seed generated from the delivered frozen app contained all eight required
+  camera entries and the expected 793,080-byte AArch64 provider.
+
+No guest was booted; real-app frame acceptance still requires the user's
+`camera.txt` and screenshot.

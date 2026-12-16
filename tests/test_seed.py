@@ -9,9 +9,32 @@ from androidbox import seed
 
 # Mirrors androidbox.bundled.CAMERA_HAL without importing the frozen lookup.
 seed_camera_hal_name = "android.hardware.camera.provider@2.4-external-service"
+AARCH64_ELF_HEADER = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x03\x00\xb7\x00"
+X86_64_ELF_HEADER = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x03\x00\x3e\x00"
 
 
 class SeedTests(unittest.TestCase):
+    def make_camera_payload_root(self, directory, hal_header=AARCH64_ELF_HEADER):
+        root = Path(directory) / "payload"
+        for entry in seed.PAYLOAD_ENTRIES:
+            path = root / entry
+            if entry in ("Makefile", "androidbox.py"):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("# payload fixture\n", encoding="utf-8")
+            else:
+                path.mkdir(parents=True, exist_ok=True)
+        camera = root / "guest/camera-hal"
+        (camera / "build").mkdir(parents=True)
+        (camera / "build" / seed_camera_hal_name).write_bytes(hal_header)
+        (camera / "deploy").mkdir(parents=True)
+        for suffix in ("xml", "rc"):
+            (camera / "deploy" / f"{seed_camera_hal_name}.{suffix}").write_text(
+                "fixture\n", encoding="utf-8")
+        for name in ("provision.sh", "camera-bridge.py", "camera-bridge.service",
+                     "camera-vivid-format.sh", "camera-vivid-format.service"):
+            (root / "guest" / name).write_text("fixture\n", encoding="utf-8")
+        return root
+
     def test_seed_path_sits_next_to_the_guest_disk(self):
         self.assertEqual(
             seed.seed_path_for("/data/guests/androidbox-aarch64.qcow2"),
@@ -146,6 +169,34 @@ class SeedTests(unittest.TestCase):
         self.assertEqual(len(hal), 1, f"the provider binary must travel: {hal}")
         self.assertIn(f"{seed.PAYLOAD_DIRECTORY}/guest/camera-hal/src/jpeg.cpp", names,
                       "the provider's sources still travel, since provision.sh builds nothing")
+
+    def test_verify_camera_seed_accepts_the_complete_aarch64_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_camera_payload_root(directory)
+            described = seed.verify_camera_seed(root=root)
+        self.assertEqual(described["label"], seed.SEED_LABEL)
+        self.assertTrue(described["stamp"].startswith(f"{seed.__version__}-"))
+        self.assertEqual(described["camera_hal"]["bytes"], len(AARCH64_ELF_HEADER))
+        self.assertEqual(described["entries"], len(seed.CAMERA_PAYLOAD_ENTRIES))
+
+    def test_verify_camera_seed_rejects_a_missing_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_camera_payload_root(directory)
+            (root / "guest/camera-hal/build" / seed_camera_hal_name).unlink()
+            with self.assertRaisesRegex(ValueError, "camera payload is missing"):
+                seed.verify_camera_seed(root=root)
+
+    def test_frozen_self_test_verifies_the_camera_seed_payload(self):
+        source = (Path(__file__).resolve().parent.parent / "androidbox/selftest.py").read_text(
+            encoding="utf-8")
+        self.assertIn("verify_camera_seed()", source)
+        self.assertIn('"camera_seed": camera_seed', source)
+
+    def test_verify_camera_seed_rejects_a_64bit_x86_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_camera_payload_root(directory, X86_64_ELF_HEADER)
+            with self.assertRaisesRegex(ValueError, "AArch64"):
+                seed.verify_camera_seed(root=root)
 
     def test_write_payload_archive_is_deterministic(self):
         with tempfile.TemporaryDirectory() as directory:
