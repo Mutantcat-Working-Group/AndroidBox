@@ -159,6 +159,14 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
     builder.addByte(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, &opticalStabilization, 1);
     const uint8_t facing = ANDROID_LENS_FACING_EXTERNAL;
     builder.addByte(ANDROID_LENS_FACING, &facing, 1);
+    // Required for every backward compatible camera, and read without a null
+    // check by most camera applications: the focal length they use to work out
+    // the field of view, and the focus distance of a lens that cannot focus.
+    const float focalLength = 3.5f;  // Millimetres, the usual fixed webcam lens.
+    builder.addFloat(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, &focalLength, 1);
+    // Zero is how a fixed focus lens says "everything from here to infinity".
+    const float minimumFocusDistance = 0.0f;
+    builder.addFloat(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE, &minimumFocusDistance, 1);
 
     // android.noiseReduction
     const uint8_t noiseReduction = ANDROID_NOISE_REDUCTION_MODE_OFF;
@@ -190,6 +198,15 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
     builder.addInt32(ANDROID_SENSOR_ORIENTATION, &orientation, 1);
     const int64_t maxFrameDuration = 200000000LL;  // 5 fps floor.
     builder.addInt64(ANDROID_SENSOR_INFO_MAX_FRAME_DURATION, &maxFrameDuration, 1);
+    // Also required for every backward compatible camera. Nothing fills a
+    // sensor here - the frames come from a loopback device - so the physical
+    // size is derived from the largest stream at a 1.4 micrometre pixel pitch,
+    // which keeps the field of view an application computes from it sane.
+    const float physicalSize[2] = {static_cast<float>(sensorWidth) * 0.0014f,
+                                   static_cast<float>(sensorHeight) * 0.0014f};
+    builder.addFloat(ANDROID_SENSOR_INFO_PHYSICAL_SIZE, physicalSize, 2);
+    const uint8_t colorFilterArrangement = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB;
+    builder.addByte(ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT, &colorFilterArrangement, 1);
 
     // android.shading
     const uint8_t shadingMode = ANDROID_SHADING_MODE_OFF;
@@ -295,6 +312,8 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
         ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES,
         ANDROID_JPEG_MAX_SIZE,
         ANDROID_LENS_FACING,
+        ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS,
+        ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE,
         ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
         ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION,
         ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
@@ -313,6 +332,8 @@ std::vector<uint8_t> buildCharacteristics(uint32_t sensorWidth, uint32_t sensorH
         ANDROID_SCALER_CROPPING_TYPE,
         ANDROID_SENSOR_AVAILABLE_TEST_PATTERN_MODES,
         ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE,
+        ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT,
+        ANDROID_SENSOR_INFO_PHYSICAL_SIZE,
         ANDROID_SENSOR_INFO_MAX_FRAME_DURATION,
         ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE,
         ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE,

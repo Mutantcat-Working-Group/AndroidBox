@@ -1324,3 +1324,19 @@ image would fail too.
 The test was checked against a deliberate defect rather than trusted: swapping U
 and V in `yuvToRgba` makes both the C++ colour cases and the independent
 comparison fail, and restoring it makes them pass again.
+
+## Two Required Characteristics Were Missing (2026-12-16)
+
+An application reading the advertised characteristics of a backward compatible
+camera is entitled to assume a fixed set of them exists. Nothing enforces it at
+runtime: the framework simply reports nothing for a key the provider never wrote,
+and `CameraCharacteristics.getFocalLengths()` or `.getSensorPhysicalSize()`
+returns null. Two of them were missing here - the focal lengths and the physical
+size - along with the minimum focus distance and the colour filter arrangement,
+which third party camera applications read for the field of view and for the
+demosaic they assume.
+
+All four are now written, and `tests/test_camera_hal.py` carries the list of
+characteristics a backward compatible camera must provide and asserts every one
+of them is written. Removing any single one fails that check; the list is the
+documentation of what the provider promises.

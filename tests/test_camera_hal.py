@@ -267,6 +267,69 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertEqual(sorted(settings_written - request_keys), [],
                          "the default request settings use keys that are not request keys")
 
+    def test_the_required_characteristics_of_a_backward_compatible_camera(self):
+        """The keys an app may read without checking they exist.
+
+        Android lists a set of characteristics every backward compatible camera
+        has to provide. Their absence does not stop the device enumerating: the
+        framework simply reports nothing for them, and an application that builds
+        a preview from the field of view, or reads the focus distance, meets a
+        null it has no reason to expect. Two of them - the focal lengths and the
+        physical size - went missing here until this check was written.
+        """
+        characteristics = (HAL / "src" / "characteristics.cpp").read_text(encoding="utf-8")
+        split = characteristics.index("std::vector<uint8_t> buildDefaultRequestSettings")
+        written = set(re.findall(r"builder\.add\w+\((ANDROID_\w+)", characteristics[:split]))
+        required = {
+            "ANDROID_COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES",
+            "ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES",
+            "ANDROID_CONTROL_AE_AVAILABLE_MODES",
+            "ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES",
+            "ANDROID_CONTROL_AE_COMPENSATION_RANGE",
+            "ANDROID_CONTROL_AE_COMPENSATION_STEP",
+            "ANDROID_CONTROL_AE_LOCK_AVAILABLE",
+            "ANDROID_CONTROL_AF_AVAILABLE_MODES",
+            "ANDROID_CONTROL_AVAILABLE_EFFECTS",
+            "ANDROID_CONTROL_AVAILABLE_MODES",
+            "ANDROID_CONTROL_AVAILABLE_SCENE_MODES",
+            "ANDROID_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES",
+            "ANDROID_CONTROL_AWB_AVAILABLE_MODES",
+            "ANDROID_CONTROL_AWB_LOCK_AVAILABLE",
+            "ANDROID_CONTROL_MAX_REGIONS",
+            "ANDROID_EDGE_AVAILABLE_EDGE_MODES",
+            "ANDROID_FLASH_INFO_AVAILABLE",
+            "ANDROID_HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES",
+            "ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL",
+            "ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES",
+            "ANDROID_JPEG_MAX_SIZE",
+            "ANDROID_LENS_FACING",
+            "ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS",
+            "ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION",
+            "ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE",
+            "ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES",
+            "ANDROID_REQUEST_AVAILABLE_CAPABILITIES",
+            "ANDROID_REQUEST_MAX_NUM_INPUT_STREAMS",
+            "ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS",
+            "ANDROID_REQUEST_PARTIAL_RESULT_COUNT",
+            "ANDROID_REQUEST_PIPELINE_MAX_DEPTH",
+            "ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM",
+            "ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS",
+            "ANDROID_SCALER_CROPPING_TYPE",
+            "ANDROID_SENSOR_AVAILABLE_TEST_PATTERN_MODES",
+            "ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE",
+            "ANDROID_SENSOR_INFO_MAX_FRAME_DURATION",
+            "ANDROID_SENSOR_INFO_PHYSICAL_SIZE",
+            "ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE",
+            "ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE",
+            "ANDROID_SENSOR_ORIENTATION",
+            "ANDROID_SHADING_AVAILABLE_MODES",
+            "ANDROID_STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES",
+            "ANDROID_STATISTICS_INFO_MAX_FACE_COUNT",
+            "ANDROID_SYNC_MAX_LATENCY",
+        }
+        self.assertEqual(sorted(required - written), [],
+                         "these required characteristics are missing")
+
     def test_every_request_template_gets_the_intent_the_app_asked_for(self):
         """3A behaves differently for a still capture than for a preview.
 
