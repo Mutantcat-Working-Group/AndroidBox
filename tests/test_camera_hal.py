@@ -514,6 +514,18 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertNotIn("previous->close()", opened,
                          "a second open must not close the session that owns the camera")
 
+    def test_a_closed_session_does_not_block_reopen(self):
+        """A dead binder proxy must not make the next open return CAMERA_IN_USE."""
+        device = (HAL / "src" / "cameradevice.cpp").read_text(encoding="utf-8")
+        opened = device.split("CameraDevice::open(", 1)[1]
+        opened = opened.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("existing && !existing->isClosed()", opened,
+                      "only a live session owns the camera; a closed one may be replaced")
+        header = (HAL / "src" / "cameradevicesession.h").read_text(encoding="utf-8")
+        self.assertIn("bool isClosed();", header)
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        self.assertIn("bool CameraDeviceSession::isClosed()", session)
+
     def test_an_external_camera_is_announced_not_listed(self):
         """The AIDL contract reserves getCameraIdList() for internal cameras.
 
@@ -535,6 +547,21 @@ class CameraHalDeployTests(unittest.TestCase):
         setter = setter.split("\nvoid CameraProvider::", 1)[0]
         self.assertIn("in_callback == nullptr", setter)
         self.assertIn("Status::ILLEGAL_ARGUMENT", setter)
+
+    def test_provider_callback_does_not_run_under_the_provider_mutex(self):
+        """CameraService may re-enter the provider while handling the callback."""
+        provider = (HAL / "src" / "cameraprovider.cpp").read_text(encoding="utf-8")
+        setter = provider.split("CameraProvider::setCallback(", 1)[1]
+        setter = setter.split("\nvoid CameraProvider::", 1)[0]
+        lock_end = setter.index("}", setter.index("deviceAnnounced_ = false;"))
+        self.assertLess(lock_end, setter.index("announceDevice();"),
+                        "setCallback must release its mutex before invoking CameraService")
+        announce = provider.split("void CameraProvider::announceDevice()", 1)[1]
+        announce = announce.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("callback = callback_;", announce)
+        lock_end = announce.index("}", announce.index("callback = callback_;"))
+        self.assertLess(lock_end, announce.index("callback->cameraDeviceStatusChange"),
+                        "the binder callback must run after the local lock is released")
 
     def test_a_photograph_is_stored_the_way_up_it_was_taken(self):
         """ANDROID_JPEG_ORIENTATION is the HAL's work, not the application's.

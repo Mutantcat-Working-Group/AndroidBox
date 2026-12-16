@@ -35,23 +35,32 @@ CameraProvider::CameraProvider(std::string videoDevice) : videoDevice_(std::move
                 static_cast<int32_t>(
                         aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    callback_ = in_callback;
-    deviceAnnounced_ = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        callback_ = in_callback;
+        deviceAnnounced_ = false;
+    }
+    // CameraService handles this callback on its own binder thread and may call
+    // back into the provider before returning. Never hold our mutex across it.
     announceDevice();
     return ::ndk::ScopedAStatus::ok();
 }
 
 void CameraProvider::announceDevice() {
-    // Called with mutex_ held.
-    if (callback_ == nullptr || deviceAnnounced_) {
-        return;
+    std::shared_ptr<aidl::android::hardware::camera::provider::ICameraProviderCallback> callback;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (callback_ == nullptr || deviceAnnounced_) {
+            return;
+        }
+        callback = callback_;
     }
     // External cameras are not part of getCameraIdList(); the framework learns
     // about them through this callback instead.
-    const auto status = callback_->cameraDeviceStatusChange(
+    const auto status = callback->cameraDeviceStatusChange(
             kDeviceName, aidl::android::hardware::camera::common::CameraDeviceStatus::PRESENT);
     if (status.isOk()) {
+        std::lock_guard<std::mutex> lock(mutex_);
         deviceAnnounced_ = true;
         logInfo("announced %s as present", kDeviceName);
     } else {

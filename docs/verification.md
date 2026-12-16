@@ -1617,3 +1617,34 @@ Verification for this round:
 No guest was booted for these checks. Live provider enumeration and a real camera
 application receiving frames remain the acceptance test; the command for that
 evidence is still `python3 scripts/camera_report.py --save camera.txt`.
+
+## Reopening The Camera And Reentrant Provider Callbacks (2026-12-16)
+
+Two lifecycle defects remained after the request/buffer audit. `CameraDevice`
+kept a weak reference to its session and treated every live weak reference as an
+owner. A closed session whose binder proxy the framework had not dropped yet
+therefore made the next `open()` return `CAMERA_IN_USE`, breaking applications
+that pause, close and resume the camera. The device now asks the session for its
+closed state and replaces only a closed session; a genuinely open one still
+returns `CAMERA_IN_USE` without being stolen.
+
+`CameraProvider::setCallback()` also announced the external camera while holding
+the provider mutex. The announcement is a synchronous binder call into
+CameraService, which may re-enter the provider before returning. The callback is
+now copied under the lock and invoked after releasing it; only the small
+"announced" bookkeeping step takes the lock again.
+
+`scripts/camera_report.py` gained a binder-service probe. Installed files alone
+cannot distinguish a provider that init never started from one that registered
+but announced no device, so the report now checks `service list` for
+`android.hardware.camera.provider.ICameraProvider/external/0` and says explicitly
+when the files are present but the service is not registered.
+
+Verification for this round:
+
+- Full unittest suite: 547 tests, OK (one skipped).
+- Camera host/contract tests: 70 tests, OK.
+- NDK r26c HAL build: exit 0, no reported warnings.
+- Ruff: no findings.
+
+No guest was booted. The end-to-end acceptance evidence is still outstanding.

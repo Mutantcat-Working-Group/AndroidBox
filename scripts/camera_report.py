@@ -49,6 +49,10 @@ PROBES = (
                            "ls -l /vendor/etc/vintf/manifest | grep -i camera; "
                            "ls -l /vendor/etc/init | grep -i camera"],
      None),
+    ("Camera provider binder service",
+      ["shell", "sh", "-c", "service list | grep -i 'camera.provider' || "
+                            "echo 'no camera provider service'"],
+      None),
     ("Camera provider process",
      ["shell", "sh", "-c", "ps -A | grep -i camera || echo 'no camera process'"],
      None),
@@ -139,6 +143,7 @@ def verdict(report: str) -> list[str]:
                 "Nothing above came from Android."]
 
     installed = section(report, "Camera provider installed in /vendor").lower()
+    binder = section(report, "Camera provider binder service").lower()
     devices = section(report, "Camera devices Android knows about")
     log = section(report, "Provider and camera service log")
 
@@ -148,6 +153,10 @@ def verdict(report: str) -> list[str]:
         return ["the provider is not in /vendor: provision.sh installs it through the vendor "
                 "overlay, so either the guest was never re-provisioned or the overlay is not "
                 "mounted."]
+
+    if binder and "camera.provider" not in binder:
+        return ["the provider files are in /vendor but the camera.provider binder service is "
+                "not registered: check the init service and the provider log below."]
 
     no_device = "Number of camera devices: 0" in devices.replace(":", ": ").replace("  ", " ")
     if no_device:

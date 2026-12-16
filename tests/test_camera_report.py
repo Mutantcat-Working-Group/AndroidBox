@@ -66,8 +66,9 @@ class CameraReportTests(unittest.TestCase):
             adb = str(StubAdb(directory).path)
             text = report.build_report(adb, None)
         for heading in ("Android version and ABI", "Camera devices Android knows about",
-                        "Camera provider installed in /vendor", "Camera provider process",
-                        "Loopback node and its format", "Provider and camera service log"):
+                        "Camera provider installed in /vendor", "Camera provider binder service",
+                        "Camera provider process", "Loopback node and its format",
+                        "Provider and camera service log"):
             self.assertIn(f"== {heading} ==", text)
         self.assertIn("(empty)", text)
 
@@ -114,13 +115,17 @@ class CameraReportTests(unittest.TestCase):
         report = load()
 
         def text(vendor="android.hardware.camera.provider@2.4-external-service",
-                 devices="Number of camera devices: 1", log="CameraHal: got a 640x480 frame"):
+                 devices="Number of camera devices: 1", log="CameraHal: got a 640x480 frame",
+                 binder="android.hardware.camera.provider.ICameraProvider/external/0"):
             return ("AndroidBox camera report\n"
                     f"\n== Camera devices Android knows about ==\n  {devices}\n"
                     f"\n== Camera provider installed in /vendor ==\n  {vendor}\n"
+                    f"\n== Camera provider binder service ==\n  {binder}\n"
                     f"\n== Provider and camera service log ==\n  {log}\n")
 
         self.assertIn("not in /vendor", " ".join(report.verdict(text(vendor="(empty)"))))
+        self.assertIn("not registered",
+                      " ".join(report.verdict(text(binder="no camera provider service"))))
         self.assertIn("no camera device",
                       " ".join(report.verdict(text(devices="Number of camera devices: 0"))))
         self.assertIn("no frame reached",

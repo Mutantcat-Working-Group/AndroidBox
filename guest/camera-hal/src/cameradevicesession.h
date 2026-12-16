@@ -74,6 +74,9 @@ public:
                     callback);
 
     ::ndk::ScopedAStatus close() override;
+    // The device uses this to distinguish a live owner from a closed session
+    // whose binder proxy the framework has not dropped yet.
+    bool isClosed();
     ::ndk::ScopedAStatus configureStreams(
             const ::aidl::android::hardware::camera::device::StreamConfiguration&
                     in_requestedConfiguration,

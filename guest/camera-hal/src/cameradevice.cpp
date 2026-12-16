@@ -120,7 +120,8 @@ CameraDevice::CameraDevice(std::string videoDevice) : videoDevice_(std::move(vid
     // closing the first session kills the preview of an application that is
     // still using the camera, which is the one thing the framework's resource
     // arbitration is there to prevent.
-    if (session_.lock()) {
+    const auto existing = session_.lock();
+    if (existing && !existing->isClosed()) {
         __android_log_print(ANDROID_LOG_INFO, kLogTag, "the camera is already open");
         _aidl_return->reset();
         return ::ndk::ScopedAStatus::fromServiceSpecificError(

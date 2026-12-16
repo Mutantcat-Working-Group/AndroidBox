@@ -387,6 +387,11 @@ CameraDeviceSession::~CameraDeviceSession() {
     return ::ndk::ScopedAStatus::ok();
 }
 
+bool CameraDeviceSession::isClosed() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return closed_;
+}
+
 ::ndk::ScopedAStatus CameraDeviceSession::configureStreams(
         const ::aidl::android::hardware::camera::device::StreamConfiguration&
                 in_requestedConfiguration,
