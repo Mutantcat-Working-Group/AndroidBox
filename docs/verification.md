@@ -1648,3 +1648,44 @@ Verification for this round:
 - Ruff: no findings.
 
 No guest was booted. The end-to-end acceptance evidence is still outstanding.
+
+## Buffer Safety And Non-Blocking Camera Open (2026-12-16)
+
+The next audit found one startup-latency defect and several buffer-lifecycle
+defects. `CameraDeviceSession::start()` called `FrameSource::start()` on the
+CameraService binder thread, and the frame source synchronously polled
+`VIDIOC_G_FMT` for up to 30 seconds while waiting for the bridge to publish a
+format. A normal boot/open race could therefore stall camera open for half a
+minute. Frame-source startup now launches its worker immediately; the worker owns
+connect/retry, `queryFormat()` performs one non-blocking attempt, and the worker
+waits one second between retries. The running flag is atomic because `stop()`
+writes it from the session thread. Session startup is single-use, rejects calls
+after close, and stops the frame source if creating the session worker fails.
+
+The JPEG path also locked a BLOB buffer and returned it without calling
+`AHardwareBuffer_unlock`, which could prevent the framework from consuming a
+captured image. BLOB buffers are now unlocked after the JPEG and transport header
+are written. A successful lock with a null mapping is released without closing
+the already-consumed acquire fence, and a successful YUV lock with too few planes
+is unlocked rather than treating the fence as still owned by the caller.
+
+Before writing, the fill path now rejects gralloc descriptors smaller than the
+requested stream, RGBA rows shorter than the requested width, and YUV planes
+whose data pointers, luma pixel stride, or row/pixel strides cannot hold the
+requested layout. A BLOB stream given a non-BLOB buffer fails instead of writing
+the JPEG transport header into pixel memory.
+
+`scripts/camera_report.py --save` now appends its verdict to the saved report, so
+a downloaded `camera.txt` includes both the raw probes and the conclusion.
+
+Verification for this round:
+
+- Full unittest suite: 558 tests, OK (one skipped).
+- Camera host/contract tests: 80 tests, OK.
+- NDK r26c HAL build: exit 0, no reported warnings.
+- Ruff: no findings.
+- Fresh AIDL/framework and frame/provisioning/packaging audits: no remaining
+  concrete P0/P1 findings after the startup-latency fix.
+
+No guest was booted. Enumeration in `dumpsys media.camera` and frames in a real
+camera application remain the outstanding end-to-end acceptance evidence.

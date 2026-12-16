@@ -12,6 +12,7 @@
 #include <android/log.h>
 #include <chrono>
 #include <string>
+#include <system_error>
 #include <linux/videodev2.h>
 
 namespace androidbox {
@@ -21,10 +22,6 @@ namespace {
 
 constexpr int kBufferCount = 2;
 constexpr int kMaxFrameBytes = 32u << 20;  // Sanity cap for 8192x8192 YUV.
-// How long the device may carry no format before the provider gives up. The
-// bridge writes a test pattern within a few seconds of starting, so a longer
-// wait than that means there is no writer at all.
-constexpr int kFormatWaitMs = 30000;
 // How long to wait before reconnecting a stream that ended on its own: long
 // enough that a writer mid-restart is not hammered, short enough that the
 // preview comes back without the application noticing.
@@ -61,16 +58,22 @@ FrameSource::~FrameSource() {
 }
 
 bool FrameSource::start(const std::string& device) {
-    device_ = device;
-    if (!connect()) {
+    bool expected = false;
+    if (!running_.compare_exchange_strong(expected, true)) {
         return false;
     }
-    const uint32_t width = frame_.width;
-    const uint32_t height = frame_.height;
-    running_ = true;
-    thread_ = std::thread([this] { run(); });
-    __android_log_print(ANDROID_LOG_INFO, "androidbox-camera", "streaming %ux%u from %s", width,
-                        height, device.c_str());
+    device_ = device;
+    try {
+        thread_ = std::thread([this] { run(); });
+    } catch (const std::system_error& error) {
+        running_ = false;
+        __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
+                            "cannot start the frame-source thread: %s", error.what());
+        return false;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "androidbox-camera",
+                        "starting frame source for %s; the worker will wait for its writer",
+                        device.c_str());
     return true;
 }
 
@@ -131,65 +134,49 @@ void FrameSource::stop() {
 }
 
 bool FrameSource::queryFormat() {
-    // The format belongs to whoever writes the loopback device: until that
-    // writer has called VIDIOC_S_FMT the node carries no format at all and
-    // VIDIOC_G_FMT answers EINVAL. init starts the provider whenever the
-    // container boots, which has nothing to do with when the bridge restarts
-    // its encoder, so an idle device has to be waited for rather than treated
-    // as a broken one.
-    const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(kFormatWaitMs);
-    for (;;) {
-        struct v4l2_format format = {};
-        format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        if (ioctl(fd_, VIDIOC_G_FMT, &format) == 0) {
-            const uint32_t width = format.fmt.pix.width;
-            const uint32_t height = format.fmt.pix.height;
-            const uint32_t fourcc = format.fmt.pix.pixelformat;
-            const uint32_t stride = format.fmt.pix.bytesperline != 0
-                    ? format.fmt.pix.bytesperline
-                    : width;
-            if (width == 0 || height == 0 || width > 8192 || height > 8192) {
-                __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
-                                    "the loopback camera reports an unusable size %ux%u", width,
-                                    height);
-                return false;
-            }
-            if (fourcc != kExpectedFourcc) {
-                __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
-                                    "the loopback camera carries %s, but only %s is supported",
-                                    fourccName(fourcc).c_str(), fourccName(kExpectedFourcc).c_str());
-                return false;
-            }
-            if ((width & 1) != 0 || (height & 1) != 0 || (stride & 1) != 0 || stride < width) {
-                __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
-                                    "the loopback camera reports an unusable YU12 layout %ux%u "
-                                    "stride %u",
-                                    width, height, stride);
-                return false;
-            }
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                frame_.width = width;
-                frame_.height = height;
-                frame_.stride = stride;
-                frame_.fourcc = fourcc;
-            }
-            return true;
-        }
-        if (errno != EINVAL) {
+    // The writer owns the format. Until it calls VIDIOC_S_FMT the node answers
+    // EINVAL; that is a normal startup state, not a reason to block camera open.
+    // The worker retries connect() after a short delay until a writer appears.
+    struct v4l2_format format = {};
+    format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(fd_, VIDIOC_G_FMT, &format) != 0) {
+        if (errno == EINVAL) {
+            __android_log_print(ANDROID_LOG_INFO, "androidbox-camera",
+                                "the loopback camera has no writer format yet; retrying");
+        } else {
             logError("cannot read the loopback camera format");
-            return false;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
-                                "the loopback camera carried no format for %d ms; "
-                                "is the camera bridge writing to it?",
-                                kFormatWaitMs);
-            return false;
-        }
-        usleep(200 * 1000);
+        return false;
     }
+    const uint32_t width = format.fmt.pix.width;
+    const uint32_t height = format.fmt.pix.height;
+    const uint32_t fourcc = format.fmt.pix.pixelformat;
+    const uint32_t stride = format.fmt.pix.bytesperline != 0 ? format.fmt.pix.bytesperline : width;
+    if (width == 0 || height == 0 || width > 8192 || height > 8192) {
+        __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
+                            "the loopback camera reports an unusable size %ux%u", width, height);
+        return false;
+    }
+    if (fourcc != kExpectedFourcc) {
+        __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
+                            "the loopback camera carries %s, but only %s is supported",
+                            fourccName(fourcc).c_str(), fourccName(kExpectedFourcc).c_str());
+        return false;
+    }
+    if ((width & 1) != 0 || (height & 1) != 0 || (stride & 1) != 0 || stride < width) {
+        __android_log_print(ANDROID_LOG_ERROR, "androidbox-camera",
+                            "the loopback camera reports an unusable YU12 layout %ux%u stride %u",
+                            width, height, stride);
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        frame_.width = width;
+        frame_.height = height;
+        frame_.stride = stride;
+        frame_.fourcc = fourcc;
+    }
+    return true;
 }
 
 bool FrameSource::setupBuffers() {
@@ -266,35 +253,33 @@ void FrameSource::teardownBuffers() {
 
 void FrameSource::run() {
     while (running_) {
+        if (!connect()) {
+            // The node may not exist yet, or the bridge may not have published
+            // its format. Retry on this worker instead of making camera open
+            // wait, and keep the delay so a missing device is not a busy loop.
+            for (int slice = 0; running_ && slice < kReconnectSlices; ++slice) {
+                usleep(kReconnectSliceMs * 1000);
+            }
+            continue;
+        }
+        __android_log_print(ANDROID_LOG_INFO, "androidbox-camera", "streaming %ux%u from %s",
+                            width(), height(), device_.c_str());
         pump();
         if (!running_) {
             break;
         }
         // The stream ended without anyone asking it to. The usual cause is the
         // bridge restarting its encoder, which closes and reopens the loopback
-        // device: the descriptors this thread was reading from are gone, and the
-        // application would keep a black preview until it closed and reopened the
-        // camera. Reconnecting keeps the session alive across that.
+        // device: the descriptors this thread was reading from are gone at that
+        // point, and the application would keep a black preview until it closed
+        // and reopened the camera. Reconnecting keeps the session alive across
+        // that.
         __android_log_print(ANDROID_LOG_WARN, "androidbox-camera",
                             "the loopback camera stream ended; reconnecting");
         disconnect();
         for (int slice = 0; running_ && slice < kReconnectSlices; ++slice) {
             usleep(kReconnectSliceMs * 1000);
         }
-        if (!running_) {
-            break;
-        }
-        if (!connect()) {
-            // The device is still away. Try again rather than leaving the thread
-            // dead, but keep the wait between attempts so a missing node does not
-            // turn into a busy loop.
-            for (int slice = 0; running_ && slice < kReconnectSlices; ++slice) {
-                usleep(kReconnectSliceMs * 1000);
-            }
-            continue;
-        }
-        __android_log_print(ANDROID_LOG_INFO, "androidbox-camera",
-                            "reconnected to %s at %ux%u", device_.c_str(), width(), height());
     }
     running_ = false;
     frameReady_.notify_all();

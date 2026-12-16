@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <system_error>
 #include <utility>
 
 #include <aidl/android/hardware/camera/common/Status.h>
@@ -333,21 +334,38 @@ CameraDeviceSession::~CameraDeviceSession() {
                 static_cast<int32_t>(
                         aidl::android::hardware::camera::common::Status::ILLEGAL_ARGUMENT));
     }
-    if (!frameSource_.start(videoDevice_)) {
-        return ::ndk::ScopedAStatus::fromServiceSpecificError(
-                static_cast<int32_t>(Status::INTERNAL_ERROR));
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) {
+            return internalError();
+        }
+        if (workerRunning_) {
+            // start() is single-use. Replacing an existing joinable thread would
+            // terminate the process, and a second worker would race the first.
+            return internalError();
+        }
+        if (!frameSource_.start(videoDevice_)) {
+            return ::ndk::ScopedAStatus::fromServiceSpecificError(
+                    static_cast<int32_t>(Status::INTERNAL_ERROR));
+        }
+        // The frame source connects on its own thread, so open() does not wait
+        // for the bridge to publish a format. The worker logs the real device
+        // size once it connects; characteristics may still name the boot size.
+        __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                            "serving %s: characteristics say %ux%u; connecting in background",
+                            videoDevice_.c_str(), sensorWidth_, sensorHeight_);
+        callback_ = callback;
+        try {
+            worker_ = std::thread([this] { workerLoop(); });
+        } catch (const std::system_error& error) {
+            callback_.reset();
+            frameSource_.stop();
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                "cannot start the camera session worker: %s", error.what());
+            return internalError();
+        }
+        workerRunning_ = true;
     }
-    // The provider reads the loopback device's size when it starts, and the
-    // characteristics report it as the sensor size. The loopback writer can
-    // change the size later, so the two can differ; naming both here is what
-    // makes that visible instead of showing up as a stretched preview.
-    __android_log_print(ANDROID_LOG_INFO, kLogTag,
-                        "serving %s: characteristics say %ux%u, the device carries %ux%u",
-                        videoDevice_.c_str(), sensorWidth_, sensorHeight_,
-                        frameSource_.width(), frameSource_.height());
-    callback_ = callback;
-    workerRunning_ = true;
-    worker_ = std::thread([this] { workerLoop(); });
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -780,8 +798,16 @@ bool CameraDeviceSession::lockBuffer(AHardwareBuffer* buffer, int fence, void** 
     *mapped = nullptr;
     const int locked = AHardwareBuffer_lock(buffer, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, fence,
                                             nullptr, mapped);
-    if (locked == 0 && *mapped != nullptr) {
-        return true;
+    if (locked == 0) {
+        if (*mapped != nullptr) {
+            return true;
+        }
+        // The lock succeeded and consumed the fence even though it returned no
+        // mapping. Do not close the fence a second time.
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                            "a graphics buffer lock returned no mapping");
+        AHardwareBuffer_unlock(buffer, nullptr);
+        return false;
     }
     // A lock that refuses the buffer never takes the fence over, so the
     // duplicate has to be closed here or it leaks one descriptor per frame.
@@ -857,6 +883,19 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
                             actual.layers);
     }
 
+    // A handle can describe a smaller allocation than the stream asked for.
+    // Writing the configured dimensions into it would corrupt gralloc memory,
+    // so fail the buffer instead of trusting the two descriptions to agree.
+    if (!stream.isBlob &&
+        ((actual.width != 0 && actual.width < width) ||
+         (actual.height != 0 && actual.height < height))) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                            "stream %d asked for %ux%u but the buffer is only %ux%u",
+                            stream.id, width, height, actual.width, actual.height);
+        AHardwareBuffer_release(hardwareBuffer);
+        return false;
+    }
+
     // An IMPLEMENTATION_DEFINED stream says nothing about its layout: the
     // framework picks the gralloc format, and for a CPU-filled camera stream
     // that is usually a YUV one. Writing RGBA into a YUV buffer is what turns a
@@ -873,6 +912,13 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
         __android_log_print(ANDROID_LOG_INFO, kLogTag,
                             "the buffer of stream %d has no format metadata; filling it as 0x%x",
                             stream.id, format);
+    }
+
+    if (stream.isBlob && format != AHARDWAREBUFFER_FORMAT_BLOB) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                            "BLOB stream %d was given a 0x%x pixel buffer", stream.id, format);
+        AHardwareBuffer_release(hardwareBuffer);
+        return false;
     }
 
     if (stream.isBlob || format == AHARDWAREBUFFER_FORMAT_BLOB) {
@@ -948,6 +994,9 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
                                 "the %zu byte buffer",
                                 jpeg.size(), capacity);
         }
+        if (mapped != nullptr) {
+            AHardwareBuffer_unlock(hardwareBuffer, nullptr);
+        }
     } else if (isYuv420Format(format)) {
         AHardwareBuffer_Planes planes = {};
         // Multi-planar buffers - which is every YUV one - need the plane
@@ -955,43 +1004,68 @@ bool CameraDeviceSession::fillStreamBuffer(const Stream& stream, const CachedBuf
         const int fence = duplicateFence(handle);
         const int locked = AHardwareBuffer_lockPlanes(
                 hardwareBuffer, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, fence, nullptr, &planes);
-        if (locked != 0 || planes.planeCount < 3) {
-            // Nothing took the fence over, so the duplicate is ours to close.
+        if (locked != 0) {
+            // A failed lock never takes the fence over, so the duplicate is ours.
             if (fence >= 0) {
                 ::close(fence);
             }
             __android_log_print(ANDROID_LOG_ERROR, kLogTag,
-                                "cannot lock the %u plane graphics buffer of stream %d: %d",
-                                planes.planeCount, stream.id, locked);
+                                "cannot lock the graphics buffer of stream %d: %d", stream.id,
+                                locked);
+        } else if (planes.planeCount < 3) {
+            // A successful lock consumed the fence even though the layout is
+            // unusable. Release the lock; closing the fence here would risk
+            // closing an unrelated descriptor that reused its number.
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                "stream %d returned only %u YUV planes", stream.id,
+                                planes.planeCount);
+            AHardwareBuffer_unlock(hardwareBuffer, nullptr);
         } else {
-            Yuv420Planes destination;
-            destination.y = static_cast<uint8_t*>(planes.planes[0].data);
-            destination.yRowStride = planes.planes[0].rowStride;
-            destination.u = static_cast<uint8_t*>(planes.planes[1].data);
-            destination.uRowStride = planes.planes[1].rowStride;
-            destination.uPixelStride = planes.planes[1].pixelStride;
-            destination.v = static_cast<uint8_t*>(planes.planes[2].data);
-            destination.vRowStride = planes.planes[2].rowStride;
-            destination.vPixelStride = planes.planes[2].pixelStride;
-            // The webcam is limited-range BT.601. Honour an explicit BT.709 or
-            // limited-range dataspace by converting through RGB instead of
-            // copying the old YUV bytes under a new label.
-            std::vector<uint8_t> rgba(rgbaSize(width, height));
-            if (convertYu12ToRgba(frame.planes.data(), frame.width, frame.height, frame.stride,
-                                  width, height, rgba.data()) &&
-                convertRgbaToYuv420(rgba.data(), width, height,
-                                    dataspaceIsBt709(stream.dataSpace, width, height),
-                                    dataspaceIsLimited(stream.dataSpace), destination)) {
-                *bytesWritten = static_cast<size_t>(planes.planes[0].rowStride) * height +
-                                static_cast<size_t>(planes.planes[1].rowStride) * height / 2 +
-                                static_cast<size_t>(planes.planes[2].rowStride) * height / 2;
-                ok = true;
+            const uint32_t chromaWidth = (width + 1) / 2;
+            const uint32_t chromaHeight = (height + 1) / 2;
+            if (planes.planes[0].data == nullptr || planes.planes[1].data == nullptr ||
+                planes.planes[2].data == nullptr || planes.planes[0].pixelStride != 1 ||
+                planes.planes[0].rowStride < width ||
+                planes.planes[1].rowStride < chromaWidth ||
+                planes.planes[2].rowStride < chromaWidth ||
+                planes.planes[1].pixelStride == 0 || planes.planes[2].pixelStride == 0) {
+                __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                    "stream %d has invalid YUV plane strides for %ux%u",
+                                    stream.id, width, height);
+            } else {
+                Yuv420Planes destination;
+                destination.y = static_cast<uint8_t*>(planes.planes[0].data);
+                destination.yRowStride = planes.planes[0].rowStride;
+                destination.u = static_cast<uint8_t*>(planes.planes[1].data);
+                destination.uRowStride = planes.planes[1].rowStride;
+                destination.uPixelStride = planes.planes[1].pixelStride;
+                destination.v = static_cast<uint8_t*>(planes.planes[2].data);
+                destination.vRowStride = planes.planes[2].rowStride;
+                destination.vPixelStride = planes.planes[2].pixelStride;
+                // The webcam is limited-range BT.601. Honour an explicit BT.709 or
+                // limited-range dataspace by converting through RGB instead of
+                // copying the old YUV bytes under a new label.
+                std::vector<uint8_t> rgba(rgbaSize(width, height));
+                if (convertYu12ToRgba(frame.planes.data(), frame.width, frame.height,
+                                      frame.stride, width, height, rgba.data()) &&
+                    convertRgbaToYuv420(rgba.data(), width, height,
+                                        dataspaceIsBt709(stream.dataSpace, width, height),
+                                        dataspaceIsLimited(stream.dataSpace), destination)) {
+                    *bytesWritten = static_cast<size_t>(planes.planes[0].rowStride) * height +
+                                    static_cast<size_t>(planes.planes[1].rowStride) * chromaHeight +
+                                    static_cast<size_t>(planes.planes[2].rowStride) * chromaHeight;
+                    ok = true;
+                }
             }
             AHardwareBuffer_unlock(hardwareBuffer, nullptr);
         }
     } else if (isRgbaFormat(format)) {
         void* mapped = nullptr;
-        if (lockBuffer(hardwareBuffer, duplicateFence(handle), &mapped)) {
+        if (actual.stride < width) {
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                "stream %d has RGBA stride %u for width %u", stream.id,
+                                actual.stride, width);
+        } else if (lockBuffer(hardwareBuffer, duplicateFence(handle), &mapped)) {
             std::vector<uint8_t> rgba(rgbaSize(width, height));
             if (convertYu12ToRgba(frame.planes.data(), frame.width, frame.height, frame.stride,
                                   width, height, rgba.data())) {

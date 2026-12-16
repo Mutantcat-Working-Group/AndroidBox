@@ -10,6 +10,7 @@
 #ifndef ANDROIDBOX_CAMERA_FRAMESOURCE_H
 #define ANDROIDBOX_CAMERA_FRAMESOURCE_H
 
+#include <atomic>
 #include <cstdint>
 #include <condition_variable>
 #include <mutex>
@@ -37,9 +38,10 @@ public:
     FrameSource(const FrameSource&) = delete;
     FrameSource& operator=(const FrameSource&) = delete;
 
-    // Opens the device and starts a background thread that keeps one buffer
-    // dequeued. Returns false with a message logged when the device is absent
-    // or does not support capture.
+    // Starts a background thread immediately. The worker opens the device and
+    // retries until the bridge publishes a format, so camera open never waits on
+    // a missing writer. Returns false only if already running or thread creation
+    // fails.
     bool start(const std::string& device);
     void stop();
 
@@ -58,13 +60,13 @@ public:
     uint32_t width() const;
     uint32_t height() const;
 
-    bool running() const { return running_; }
+    bool running() const { return running_.load(); }
 
 private:
     void run();
     // Opens the node, remembers the format its writer chose and starts the
-    // stream; disconnect() undoes it. Both are used by start() and by the worker
-    // when a stream that ended on its own is reconnected.
+    // stream; disconnect() undoes it. The worker calls this at startup and again
+    // whenever a stream ends or the bridge restarts.
     bool connect();
     void disconnect();
     // Reads frames until the stream ends; the worker decides what to do next.
@@ -74,7 +76,7 @@ private:
     bool queryFormat();
 
     int fd_ = -1;
-    bool running_ = false;
+    std::atomic<bool> running_{false};
     std::string device_;
 
     // Mutable so the size accessors can stay const.

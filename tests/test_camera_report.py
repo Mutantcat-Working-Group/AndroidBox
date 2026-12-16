@@ -10,7 +10,9 @@ A stub adb is used here rather than a device, so the probes, the filtering and
 the single-device rule are all exercised without one.
 """
 
+import contextlib
 import importlib.util
+import io
 import os
 import stat
 import tempfile
@@ -138,6 +140,18 @@ class CameraReportTests(unittest.TestCase):
         report = load()
         text = report.build_report("/nonexistent/adb", None)
         self.assertIn("adb could not reach the guest", " ".join(report.verdict(text)))
+
+    def test_the_saved_report_includes_the_conclusion(self):
+        report = load()
+        with tempfile.TemporaryDirectory() as directory:
+            adb = str(StubAdb(directory).path)
+            saved = Path(directory) / "camera.txt"
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(report.main(["--adb", adb, "--save", str(saved)]), 0)
+            text = saved.read_text(encoding="utf-8")
+        self.assertIn("== Conclusion ==", text)
+        self.assertIn("Camera provider binder service", text)
 
     def test_adb_is_found_where_the_application_keeps_it(self):
         report = load()

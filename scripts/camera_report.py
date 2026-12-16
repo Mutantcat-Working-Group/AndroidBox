@@ -195,10 +195,12 @@ def main(argv: list[str] | None = None) -> int:
     options = parser.parse_args(argv)
     adb = find_adb(options.adb)
     report = build_report(adb, adb_serial(adb))
+    conclusion = "\n".join(verdict(report))
     print(report)
-    print("== Conclusion ==\n" + "\n".join(verdict(report)))
+    print("== Conclusion ==\n" + conclusion)
     if options.save:
-        Path(options.save).write_text(report, encoding="utf-8")
+        Path(options.save).write_text(report + "\n== Conclusion ==\n" + conclusion + "\n",
+                                      encoding="utf-8")
         print(f"saved to {options.save}", file=sys.stderr)
     return 0
 

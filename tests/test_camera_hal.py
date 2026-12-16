@@ -587,6 +587,33 @@ class CameraHalDeployTests(unittest.TestCase):
         orientation = orientation.split("\n}\n", 1)[0]
         self.assertIn("% 90 == 0", orientation)
 
+    def test_frame_source_connect_does_not_block_camera_open(self):
+        """Opening the camera must not wait for the bridge to publish a format."""
+        source = (HAL / "src" / "framesource.cpp").read_text(encoding="utf-8")
+        start = source.split("bool FrameSource::start(", 1)[1]
+        start = start.split("\nbool FrameSource::connect", 1)[0]
+        self.assertNotIn("connect()", start,
+                         "start() runs on the CameraService binder thread")
+        self.assertIn("std::thread", start)
+        worker = source.split("void FrameSource::run() {", 1)[1]
+        worker = worker.split("void FrameSource::pump() {", 1)[0]
+        self.assertIn("if (!connect())", worker,
+                      "the frame-source worker owns connection retries")
+
+    def test_format_query_does_not_sleep_until_a_writer_appears(self):
+        """An idle loopback node is retried by the worker, not by open()."""
+        source = (HAL / "src" / "framesource.cpp").read_text(encoding="utf-8")
+        self.assertNotIn("kFormatWaitMs", source)
+        query = source.split("bool FrameSource::queryFormat() {", 1)[1]
+        query = query.split("\nbool FrameSource::setupBuffers", 1)[0]
+        self.assertNotIn("deadline", query)
+        self.assertIn("VIDIOC_G_FMT", query)
+
+    def test_frame_source_running_flag_is_atomic(self):
+        """stop() writes the flag from the session thread while run() reads it."""
+        header = (HAL / "src" / "framesource.h").read_text(encoding="utf-8")
+        self.assertIn("std::atomic<bool> running_", header)
+
     def test_a_stream_that_ends_on_its_own_is_reconnected(self):
         """The bridge restarting its encoder closes the node under the reader.
 
@@ -604,8 +631,10 @@ class CameraHalDeployTests(unittest.TestCase):
         # The reconnect attempt comes after the stream is torn down, not before:
         # reconnecting while the old descriptors are still held is the state the
         # loopback device refuses to give out again.
-        self.assertLess(worker.index("disconnect();"), worker.index("if (!connect())"),
-                        "the stream has to be torn down before it is reconnected")
+        self.assertLess(worker.index("if (!connect())"), worker.index("pump();"),
+                        "each worker iteration connects before reading frames")
+        self.assertLess(worker.index("pump();"), worker.index("disconnect();"),
+                        "the stream has to be torn down before the next loop iteration")
         # A failed reconnect has to wait before trying again, or a node that is
         # still away becomes a busy loop in a vendor process.
         failed = worker.split("if (!connect())", 1)[1].split("\n        }", 1)[0]
@@ -880,6 +909,25 @@ class CameraHalDeployTests(unittest.TestCase):
                         body.index("callback_->processCaptureResult"),
                         "a targetless error must stop after its notification")
 
+    def test_start_is_single_use_and_rejected_after_close(self):
+        """A duplicate start must not replace a joinable worker or revive a closed session."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        start = session.split("CameraDeviceSession::start(", 1)[1]
+        start = start.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("if (closed_)", start)
+        self.assertIn("if (workerRunning_)", start)
+        self.assertIn("workerRunning_ = true", start)
+        self.assertIn("Status::INTERNAL_ERROR", start)
+
+    def test_session_worker_thread_failure_stops_the_frame_source(self):
+        """A failed worker thread must not leave a reader running without a consumer."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        start = session.split("CameraDeviceSession::start(", 1)[1]
+        start = start.split("\n::ndk::ScopedAStatus ", 1)[0]
+        self.assertIn("catch (const std::system_error", start)
+        self.assertIn("frameSource_.stop()", start)
+        self.assertIn("callback_.reset()", start)
+
     def test_session_methods_reject_calls_after_close(self):
         """Every session method except close/repeatingRequestEnd must fail after close."""
         session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
@@ -957,6 +1005,24 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertIn("jpegHeight = height", fill)
         self.assertIn("jpegStride = width", fill)
 
+    def test_blob_buffer_is_unlocked_after_the_jpeg_write(self):
+        """A locked BLOB cannot be returned to the framework for decoding."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        fill = session.split("bool CameraDeviceSession::fillStreamBuffer(", 1)[1]
+        fill = fill.split("\nvoid CameraDeviceSession::reportBufferError", 1)[0]
+        blob = fill.split("if (stream.isBlob || format == AHARDWAREBUFFER_FORMAT_BLOB)", 1)[1]
+        blob = blob.split("} else if (isYuv420Format", 1)[0]
+        self.assertIn("AHardwareBuffer_unlock(hardwareBuffer, nullptr)", blob)
+        self.assertLess(blob.index("memcpy(mapped, jpeg.data()"),
+                                  blob.index("AHardwareBuffer_unlock(hardwareBuffer, nullptr)"))
+
+    def test_a_blob_stream_refuses_a_non_blob_buffer(self):
+        """The JPEG transport header must never be written into a pixel buffer."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        fill = session.split("bool CameraDeviceSession::fillStreamBuffer(", 1)[1]
+        fill = fill.split("\nvoid CameraDeviceSession::reportBufferError", 1)[0]
+        self.assertIn("stream.isBlob && format != AHARDWAREBUFFER_FORMAT_BLOB", fill)
+
     def test_the_source_stride_is_used_for_every_conversion(self):
         """V4L2 bytesperline can exceed width; using width reads padded rows wrong."""
         session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
@@ -965,6 +1031,45 @@ class CameraHalDeployTests(unittest.TestCase):
         self.assertGreaterEqual(fill.count("frame.stride"), 3,
                                 "JPEG, YUV and RGBA all need the source row stride")
         self.assertNotIn("frame.width, frame.height, frame.width", fill)
+
+    def test_buffer_dimensions_and_plane_strides_are_validated(self):
+        """A mismatched gralloc buffer must fail before a write can overrun it."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        fill = session.split("bool CameraDeviceSession::fillStreamBuffer(", 1)[1]
+        fill = fill.split("\nvoid CameraDeviceSession::reportBufferError", 1)[0]
+        self.assertIn("actual.width != 0 && actual.width < width", fill)
+        self.assertIn("actual.height != 0 && actual.height < height", fill)
+        self.assertIn("actual.stride < width", fill)
+        self.assertIn("planes.planes[0].rowStride < width", fill)
+        self.assertIn("chromaWidth = (width + 1) / 2", fill)
+        self.assertIn("planes.planes[1].rowStride < chromaWidth", fill)
+        self.assertIn("planes.planes[2].rowStride < chromaWidth", fill)
+        self.assertIn("planes.planes[1].pixelStride == 0", fill)
+        self.assertIn("planes.planes[2].pixelStride == 0", fill)
+
+    def test_yuv_lock_failure_and_plane_count_are_distinguished(self):
+        """A successful lock owns the fence even when the plane count is wrong."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        fill = session.split("bool CameraDeviceSession::fillStreamBuffer(", 1)[1]
+        fill = fill.split("\nvoid CameraDeviceSession::reportBufferError", 1)[0]
+        self.assertIn("if (locked != 0)", fill)
+        self.assertIn("else if (planes.planeCount < 3)", fill)
+        plane_branch = fill.split("else if (planes.planeCount < 3)", 1)[1]
+        plane_branch = plane_branch.split("} else {", 1)[0]
+        self.assertIn("AHardwareBuffer_unlock(hardwareBuffer, nullptr)", plane_branch,
+                      "a successful lock must be released even for an invalid plane count")
+
+    def test_successful_lock_with_null_mapping_keeps_fence_ownership(self):
+        """Only a failed lock leaves the duplicate fence for the caller to close."""
+        session = (HAL / "src" / "cameradevicesession.cpp").read_text(encoding="utf-8")
+        helper = session.split("bool CameraDeviceSession::lockBuffer(", 1)[1]
+        helper = helper.split("\nbool CameraDeviceSession::fillStreamBuffer", 1)[0]
+        self.assertIn("if (locked == 0)", helper)
+        self.assertIn("if (*mapped != nullptr)", helper)
+        self.assertLess(helper.index("if (locked == 0)"), helper.index("::close(fence)"),
+                        "a successful lock consumes the fence even if mapping is null")
+        self.assertIn("AHardwareBuffer_unlock(buffer, nullptr)", helper,
+                      "a successful lock with no mapping must still be released")
 
     def test_rgb888_is_not_written_as_rgba8888(self):
         """RGB_888 is three bytes per pixel; the RGBA writer would overrun it."""
