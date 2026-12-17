@@ -43,6 +43,13 @@ CAMERA_PAYLOAD_ENTRIES = (
     "guest/camera-vivid-format.sh",
     "guest/camera-vivid-format.service",
 )
+# The provisioner runs `make` in the payload root and copies androidbox.py from
+# it. A PyInstaller destination mistake once stored both as directories, so the
+# guest reached make with a Makefile directory and first boot failed. Keep the
+# expected shape explicit and verify it in the frozen seed.
+PAYLOAD_FILE_ENTRIES = ("Makefile", "androidbox.py")
+PAYLOAD_DIRECTORY_ENTRIES = tuple(
+    entry for entry in PAYLOAD_ENTRIES if entry not in PAYLOAD_FILE_ENTRIES)
 DEFAULT_PASSWORD = "androidbox"
 
 SECTOR = 2048
@@ -436,8 +443,10 @@ def verify_camera_seed(arch="aarch64", root=None):
     provisioner reads it from the compressed payload inside the NoCloud ISO. This
     verifies that the ISO carries the provider, its VINTF/init files, the bridge,
     and the vivid formatter, and that the provider is the same AArch64 binary as
-    the bundled one. It also checks that meta-data, user-data, and the version
-    file all use the same payload stamp.
+    the bundled one. It also checks that every top-level payload entry has the
+    expected file/directory shape, so a PyInstaller destination mistake cannot
+    turn Makefile into a directory again. Finally, it checks that meta-data,
+    user-data, and the version file all use the same payload stamp.
     """
     root = Path(root) if root else payload_root()
     with tempfile.TemporaryDirectory(prefix="androidbox-camera-seed-") as directory:
@@ -455,11 +464,25 @@ def verify_camera_seed(arch="aarch64", root=None):
 
     prefix = f"{PAYLOAD_DIRECTORY}/"
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
-        names = set(archive.getnames())
+        members = {member.name: member for member in archive.getmembers()}
         missing = [entry for entry in CAMERA_PAYLOAD_ENTRIES
-                   if prefix + entry not in names]
+                   if prefix + entry not in members]
         if missing:
             raise ValueError("camera payload is missing: " + ", ".join(missing))
+        for entry in PAYLOAD_FILE_ENTRIES:
+            member = members.get(prefix + entry)
+            if member is None:
+                raise ValueError("camera payload is missing: " + prefix + entry)
+            if not member.isfile():
+                raise ValueError(
+                    f"camera payload has the wrong layout: {entry} is not a file")
+        for entry in PAYLOAD_DIRECTORY_ENTRIES:
+            member = members.get(prefix + entry)
+            if member is None:
+                raise ValueError("camera payload is missing: " + prefix + entry)
+            if not member.isdir():
+                raise ValueError(
+                    f"camera payload has the wrong layout: {entry} is not a directory")
         provider_name = prefix + f"guest/camera-hal/build/{CAMERA_HAL_NAME}"
         provider = archive.extractfile(provider_name)
         if provider is None:

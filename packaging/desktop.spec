@@ -65,8 +65,14 @@ analysis = Analysis(
     # provider's NDK cache and object files live under guest/camera-hal and
     # belong to the machine that built it, not to the guest.
     + [stage_guest_tree(root, root / "build" / "staged-payload")]
+    # PyInstaller's second tuple item is a destination directory, not a file
+    # path. Sending a top-level file to "Makefile" therefore creates
+    # Makefile/Makefile; the seed then contains a Makefile directory and the
+    # guest's first boot dies at `make`. Copy top-level files into the bundle
+    # root and keep only real directories addressed by name.
+    + [(str(root / entry), ".") for entry in ("Makefile", "androidbox.py")]
     + [(str(root / entry), entry) for entry in
-       ("Makefile", "androidbox.py", "data", "tools", "dbus", "systemd")]
+       ("data", "tools", "dbus", "systemd")]
     + [(str(root / "LICENSE"), "licenses/androidbox")] + runtime_data
    + images_data,
     # The desktop draws an APK's adaptive icon through Qt's SVG renderer, so

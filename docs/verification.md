@@ -2002,3 +2002,87 @@ Verification for this round:
 
 No guest was booted; real-app frame acceptance still requires the user's
 `camera.txt` and screenshot.
+
+## Live Guest Debugging And Frozen Seed Layout Fix (2026-12-17)
+
+The frozen seed was corrupt even though every camera file it named was present.
+`packaging/desktop.spec` passed top-level files such as `Makefile` and
+`androidbox.py` to PyInstaller's `datas` list with the file name as the second
+tuple item. PyInstaller treats that item as a destination directory, so the
+frozen app contained `Resources/Makefile/Makefile` and
+`Resources/androidbox.py/androidbox.py`. First boot reached
+`/opt/androidbox-src/androidbox` and then failed with:
+
+```text
+make: *** Makefile: Is a directory.  Stop.
+```
+
+That left the guest unprovisioned. The spec now sends top-level files to `.`
+and still sends only real directories (`data`, `tools`, `dbus`, `systemd`) to
+their own names. `verify_camera_seed()` now checks every `PAYLOAD_ENTRIES` entry
+is a file or directory of the expected shape, and `guest/provision.sh` refuses a
+payload with no top-level `Makefile`/`androidbox.py` before running `make`.
+
+A source-seed guest was then booted and provisioned with stamp
+`1.1.20261120-11aae6f58aa1`. The external provider started, CameraService
+reported one external camera, and LineageOS Aperture opened it and displayed
+the moving vivid test pattern. The live run produced:
+
+- `dumpsys media.camera`: `Number of camera devices: 1`, provider
+  `android.hardware.camera.provider.ICameraProvider/external/0`, camera device
+  open by `org.lineageos.aperture`, two output streams configured.
+- Provider log: repeated `request N got a 640x480 frame (N delivered)` and
+  `request N returned 1 buffers`, more than 16,000 requests during the session.
+- [camera.txt](../camera.txt) and [camera-screen.png](../camera-screen.png)
+  captured from the running Android screen with the camera preview visible.
+  The report's bridge status says `source: pattern`, so this proves the HAL and
+  CameraService path with the bridge test pattern, not a host webcam transfer.
+- `scripts/camera_report.py` compound shell probes were fixed during this run:
+  `adb shell sh -c "..."` passes `sh`, `-c`, and the script as separate argv
+  items, and adb joins them so the remote shell runs only the first bare command.
+  The probes now pass one shell argument each, the binder check uses fast
+  `service check`, and `tests/test_camera_report.py` guards the layout.
+
+Still capture was not made to work on this guest. The framework calculates a
+640x480 JPEG BLOB buffer of 703,533 bytes (from `ANDROID_JPEG_MAX_SIZE` and the
+available JPEG resolutions), then `GraphicBufferAllocator` fails to allocate
+width `703533`, height 1, format 33 (BLOB), usage 0x33 with error 3. A direct
+`AHardwareBuffer_allocate()` test on the guest fails the same way for every BLOB
+width tested, including 640 and 1920, so this is the Waydroid minigbm gralloc
+BLOB limitation rather than a HAL buffer-size error. Preview frames work; JPEG
+capture is an open platform limitation.
+
+The frozen app was rebuilt from the fixed spec and packaged into
+`dist/installers/AndroidBox-1.1.20261120-macOS-arm64.dmg` (clean, no image
+disk). `scripts/verify_frozen.py` passed both on `dist/AndroidBox.app` and on
+the read-only mounted DMG with `--require-runtime --require-camera-hal`:
+
+- `Resources/Makefile` and `Resources/androidbox.py` are regular files; the
+  corrupt `Makefile/Makefile` layout is gone.
+- `camera_seed` stamp `1.1.20261120-145d5a6381d8`, payload 1,155,545 bytes,
+  8 entries, provider 793,080 bytes SHA-256
+  `938e70003eb61d14c7fd1e55338fa28306da12074469e3f339cddddf4a6de571`.
+- DMG SHA-256:
+  `58b3277070eb8ef2341ffc168096c8260892851b39639299cc20582132e896f3`.
+- `hdiutil verify`, ad-hoc app deep/strict verification, and frozen Qt/noVNC
+  self-test passed.
+
+Verification commands:
+
+```sh
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -p "test_*.py"
+.venv/bin/python -m ruff check .
+.venv/bin/python scripts/verify_frozen.py dist/AndroidBox.app/Contents/MacOS/AndroidBox \
+  --require-runtime --require-camera-hal
+.venv/bin/python scripts/verify_frozen.py --dmg \
+  dist/installers/AndroidBox-1.1.20261120-macOS-arm64.dmg \
+  --require-runtime --require-camera-hal
+```
+
+This verifies the frozen payload layout and the live preview path. A host webcam
+transfer and JPEG still capture remain unverified/open as described above.
+
+Local results for this round: full unittest suite 618 tests, OK (one Windows
+native test skipped); focused camera-report/seed/HAL suites 135 tests, OK; Ruff,
+Python compilation, and `git diff --check` clean. The DMG checksum is recorded
+beside the installer as `AndroidBox-1.1.20261120-macOS-arm64.dmg.sha256`.

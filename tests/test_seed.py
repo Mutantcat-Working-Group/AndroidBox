@@ -112,15 +112,18 @@ class SeedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             archive = seed.write_payload_archive(Path(directory) / seed.PAYLOAD_ARCHIVE)
             with archive.open("rb") as stream, tarfile.open(fileobj=stream, mode="r:gz") as tar:
-                names = tar.getnames()
-        self.assertIn("androidbox/guest/provision.sh", names)
-        self.assertIn("androidbox/guest/net-portal.py", names)
-        self.assertIn("androidbox/guest/net-portal.service", names)
-        self.assertIn("androidbox/Makefile", names)
-        self.assertIn("androidbox/guest/vendor/libglibutil/Makefile", names)
-        self.assertIn("androidbox/guest/vendor/libgbinder/Makefile", names)
-        self.assertIn("androidbox/guest/vendor/python-gbinder/setup.py", names)
-        self.assertTrue(any(name.startswith("androidbox/tools/") for name in names))
+                members = {member.name: member for member in tar.getmembers()}
+        self.assertIn("androidbox/guest/provision.sh", members)
+        self.assertIn("androidbox/guest/net-portal.py", members)
+        self.assertIn("androidbox/guest/net-portal.service", members)
+        self.assertIn("androidbox/Makefile", members)
+        self.assertIn("androidbox/androidbox.py", members)
+        self.assertTrue(members["androidbox/Makefile"].isfile())
+        self.assertTrue(members["androidbox/androidbox.py"].isfile())
+        self.assertIn("androidbox/guest/vendor/libglibutil/Makefile", members)
+        self.assertIn("androidbox/guest/vendor/libgbinder/Makefile", members)
+        self.assertIn("androidbox/guest/vendor/python-gbinder/setup.py", members)
+        self.assertTrue(any(name.startswith("androidbox/tools/") for name in members))
 
     def test_payload_archive_leaves_the_hal_build_cache_behind(self):
         """The provider's NDK cache is the builder's, not the guest's.
@@ -184,6 +187,19 @@ class SeedTests(unittest.TestCase):
             root = self.make_camera_payload_root(directory)
             (root / "guest/camera-hal/build" / seed_camera_hal_name).unlink()
             with self.assertRaisesRegex(ValueError, "camera payload is missing"):
+                seed.verify_camera_seed(root=root)
+
+    def test_verify_camera_seed_rejects_a_top_level_file_stored_as_a_directory(self):
+        # PyInstaller datas destinations are directories. Sending the root
+        # Makefile to the "Makefile" destination produced Makefile/Makefile,
+        # which the guest reaches as a Makefile directory and `make` rejects.
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_camera_payload_root(directory)
+            makefile = root / "Makefile"
+            makefile.unlink()
+            makefile.mkdir()
+            (makefile / "Makefile").write_text("# nested fixture\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "wrong layout.*not a file"):
                 seed.verify_camera_seed(root=root)
 
     def test_frozen_self_test_verifies_the_camera_seed_payload(self):

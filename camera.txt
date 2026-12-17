@@ -1,0 +1,130 @@
+AndroidBox camera report
+adb: /Volumes/Old_Solidity/Projects/Mutantcat/AndroidBox/build/platform-tools/adb
+serial: 127.0.0.1:62274
+
+== Android version and ABI ==
+  13
+  arm64-v8a
+
+== Camera devices Android knows about ==
+  Number of camera devices: 1
+  Number of normal camera devices: 1
+  Number of public camera devices visible to API1: 1
+  Active Camera Clients:
+  (Camera ID: 0, Cost: 0, PID: 3149, Score: 0, State: 2User Id: 0, Client Package Name: org.lineageos.aperture, Conflicting Client Devices: {})
+  12-17 00:36:32 : CONNECT device 0 client for package org.lineageos.aperture (PID 3149)
+  12-17 00:52:33 : Device 0 is open. Client instance dump:
+  Client priority score: 0 state: 2
+  Client PID: 3149
+  Client package: org.lineageos.aperture
+  CameraDeviceClient[0] (0xb400e012f062eae0) dump:
+  Current client UID 10098
+  Request ID counter: 2
+  No input stream configured.
+  Current output stream/surface IDs:
+  Stream 0 Surface 0
+  Stream 1 Surface 0
+  Latest received frame:
+  android.request.pipelineDepth (c0009): byte[1]
+  android.request.frameCount (c0000): int32[1]
+  android.request.id (c0001): int32[1]
+  Stream configuration:
+  No input stream.
+  Stream[0]: Output
+  Stream use case: 0
+  Frames produced: 18993, last timestamp: 1462249626000 ns
+  Stream[1]: Output
+  Stream use case: 0
+  Frames produced: 0, last timestamp: 0 ns
+  Total stream sets: 0
+  In-flight requests:
+  Frame 18994 |  Timestamp: 0, metadata arrived: false, buffers left: 1
+  Frame 18995 |  Timestamp: 0, metadata arrived: false, buffers left: 1
+  Frame 18996 |  Timestamp: 0, metadata arrived: false, buffers left: 1
+  Frame 18997 |  Timestamp: 0, metadata arrived: false, buffers left: 1
+  ProcessCaptureRequest latency histogram: (18997) samples
+  Last request sent:
+  android.request.id (c0001): int32[1]
+  android.request.maxNumOutputStreams (c0006): int32[3]
+  android.request.maxNumInputStreams (c0008): int32[1]
+  android.request.pipelineMaxDepth (c000a): byte[1]
+  android.request.partialResultCount (c000b): int32[1]
+  android.request.availableCapabilities (c000c): byte[1]
+  android.request.availableRequestKeys (c000d): int32[19]
+  android.request.availableResultKeys (c000e): int32[25]
+  android.request.availableCharacteristicsKeys (c000f): int32[56]
+  android.scaler.availableStreamConfigurations (d000a): int32[64]
+  android.scaler.availableMinFrameDurations (d000b): int64[64]
+  android.sensor.info.maxFrameDuration (f0004): int64[1]
+
+== Camera provider installed in /vendor ==
+  -rwxr-xr-x 1 root root  793080 2026-12-17 00:28 android.hardware.camera.provider@2.4-external-service
+  -rw-r--r-- 1 root root 1102 2026-12-17 00:28 android.hardware.camera.provider@2.4-external-service.xml
+  -rw-r--r-- 1 root root 1537 2026-12-17 00:28 android.hardware.camera.provider@2.4-external-service.rc
+  938e70003eb61d14c7fd1e55338fa28306da12074469e3f339cddddf4a6de571  /vendor/bin/hw/android.hardware.camera.provider@2.4-external-service
+
+== Camera provider binder service ==
+  Service android.hardware.camera.provider.ICameraProvider/external/0: found
+
+== Camera provider process ==
+  running
+  system            82       1 2292968  10340 0                   0 S android.hardware.camera.provider@2.4-external-service
+  cameraserver     158       1 2704960  29744 0                   0 S cameraserver
+
+== Loopback node and its format ==
+  crwxrwxrwx 1 root 44 81,   0 2026-12-17 00:28 /dev/video0
+
+== Provider and camera service log ==
+  --------- beginning of main
+           1797468703.486    82  3191 D androidbox-camera: request 18000 got a 640x480 frame (18000 delivered)
+           1797468703.488    82  3191 D androidbox-camera: request 18000 returned 1 buffers
+           1797468706.522    82  3191 D androidbox-camera: request 18060 got a 640x480 frame (18060 delivered)
+           1797468706.524    82  3191 D androidbox-camera: request 18060 returned 1 buffers
+           1797468709.558    82  3191 D androidbox-camera: request 18120 got a 640x480 frame (18120 delivered)
+           1797468709.567    82  3191 D androidbox-camera: request 18120 returned 1 buffers
+           1797468712.583    82  3191 D androidbox-camera: request 18180 got a 640x480 frame (18180 delivered)
+           1797468712.586    82  3191 D androidbox-camera: request 18180 returned 1 buffers
+           1797468715.610    82  3191 D androidbox-camera: request 18240 got a 640x480 frame (18240 delivered)
+           1797468715.613    82  3191 D androidbox-camera: request 18240 returned 1 buffers
+           1797468718.633    82  3191 D androidbox-camera: request 18300 got a 640x480 frame (18300 delivered)
+           1797468718.635    82  3191 D androidbox-camera: request 18300 returned 1 buffers
+           1797468721.677    82  3191 D androidbox-camera: request 18360 got a 640x480 frame (18360 delivered)
+           1797468721.679    82  3191 D androidbox-camera: request 18360 returned 1 buffers
+           1797468724.717    82  3191 D androidbox-camera: request 18420 got a 640x480 frame (18420 delivered)
+           1797468724.720    82  3191 D androidbox-camera: request 18420 returned 1 buffers
+           1797468727.744    82  3191 D androidbox-camera: request 18480 got a 640x480 frame (18480 delivered)
+           1797468727.747    82  3191 D androidbox-camera: request 18480 returned 1 buffers
+           1797468730.787    82  3191 D androidbox-camera: request 18540 got a 640x480 frame (18540 delivered)
+           1797468730.793    82  3191 D androidbox-camera: request 18540 returned 1 buffers
+           1797468733.822    82  3191 D androidbox-camera: request 18600 got a 640x480 frame (18600 delivered)
+           1797468733.824    82  3191 D androidbox-camera: request 18600 returned 1 buffers
+           1797468736.857    82  3191 D androidbox-camera: request 18660 got a 640x480 frame (18660 delivered)
+           1797468736.860    82  3191 D androidbox-camera: request 18660 returned 1 buffers
+           1797468739.896    82  3191 D androidbox-camera: request 18720 got a 640x480 frame (18720 delivered)
+           1797468739.900    82  3191 D androidbox-camera: request 18720 returned 1 buffers
+           1797468742.928    82  3191 D androidbox-camera: request 18780 got a 640x480 frame (18780 delivered)
+           1797468742.930    82  3191 D androidbox-camera: request 18780 returned 1 buffers
+           1797468745.980    82  3191 D androidbox-camera: request 18840 got a 640x480 frame (18840 delivered)
+           1797468745.983    82  3191 D androidbox-camera: request 18840 returned 1 buffers
+           1797468749.019    82  3191 D androidbox-camera: request 18900 got a 640x480 frame (18900 delivered)
+           1797468749.024    82  3191 D androidbox-camera: request 18900 returned 1 buffers
+           1797468752.066    82  3191 D androidbox-camera: request 18960 got a 640x480 frame (18960 delivered)
+           1797468752.068    82  3191 D androidbox-camera: request 18960 returned 1 buffers
+
+== Host camera bridge status ==
+  source: pattern
+  written source: pattern
+  last host frame age seconds: unknown
+  last host write age seconds: unknown
+  last host write unix ms: unknown
+  host frames: 0
+  host writes: 0
+  pattern frames: 1
+  pattern writes: 7186
+  last frame bytes: 21739
+
+== Android screen screenshot ==
+  saved camera-screen.png (96711 bytes)
+
+== Conclusion ==
+the provider returned buffers, but the bridge reports the test pattern only; this proves the HAL path, not webcam end-to-end delivery.

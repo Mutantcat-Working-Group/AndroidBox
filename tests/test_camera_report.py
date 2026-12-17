@@ -113,7 +113,8 @@ class CameraReportTests(unittest.TestCase):
                 dumpsys_lines=("noise line", "Number of camera devices: 1", "more noise"))
             text = report.build_report(str(adb), None)
         self.assertIn("Number of camera devices: 1", text.split("== Camera provider")[0])
-        self.assertIn("nothing matching", text)
+        self.assertNotIn("noise line", text)
+        self.assertIn("(empty)", text)
 
     def test_the_report_collects_installed_hashes_and_service_state(self):
         report = load()
@@ -122,6 +123,24 @@ class CameraReportTests(unittest.TestCase):
                       " ".join(probes["Camera provider installed in /vendor"]))
         self.assertIn("getprop init.svc.vendor.camera-external",
                       " ".join(probes["Camera provider process"]))
+        self.assertIn("service check android.hardware.camera.provider",
+                      " ".join(probes["Camera provider binder service"]))
+
+    def test_compound_shell_probes_reach_the_remote_shell(self):
+        # adb joins argv with spaces, so `sh -c "a; b"` arrives as `sh -c a; b`
+        # and runs only `a`. Compound probes must be one shell argument.
+        report = load()
+        probes = {heading: arguments for heading, arguments, _keep in report.PROBES}
+        self.assertIn("ro.product.cpu.abilist",
+                      " ".join(probes["Android version and ABI"]))
+        for heading in ("Camera provider installed in /vendor",
+                        "Camera provider binder service",
+                        "Camera provider process",
+                        "Loopback node and its format"):
+            arguments = probes[heading]
+            self.assertEqual(arguments[:1], ["shell"], heading)
+            self.assertEqual(len(arguments), 2, heading)
+            self.assertNotIn("-c", arguments, heading)
 
     def test_the_device_listing_keeps_stream_activity_evidence(self):
         report = load()

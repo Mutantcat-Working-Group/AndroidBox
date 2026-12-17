@@ -48,30 +48,34 @@ ADB_CANDIDATES = (
 # than in the reader's head.
 PROBES = (
     ("Android version and ABI",
-     ["shell", "getprop", "ro.build.version.release"],
-     ["shell", "getprop", "ro.product.cpu.abilist"]),
+     ["shell", "getprop ro.build.version.release; getprop ro.product.cpu.abilist"],
+     None),
     ("Camera devices Android knows about",
      ["shell", "dumpsys", "media.camera"],
      ("camera devices", "Camera 0 information", "Number of camera", "stream", "request",
        "frame", "client")),
+    # adb joins a shell command's arguments with spaces. Passing "sh", "-c" and
+    # the script as separate argv items therefore turns the script into
+    # positional parameters and runs a bare `getprop`/`ls`; keep each compound
+    # command in one argument so the remote shell receives the semicolons.
     ("Camera provider installed in /vendor",
-     ["shell", "sh", "-c", "ls -l /vendor/bin/hw | grep -i camera; "
-                           "ls -l /vendor/etc/vintf/manifest | grep -i camera; "
-                           "ls -l /vendor/etc/init | grep -i camera; "
-                           "sha256sum /vendor/bin/hw/android.hardware.camera.provider@2.4-external-service "
-                           "2>/dev/null"],
+     ["shell", "ls -l /vendor/bin/hw | grep -i camera; "
+               "ls -l /vendor/etc/vintf/manifest | grep -i camera; "
+               "ls -l /vendor/etc/init | grep -i camera; "
+               "sha256sum /vendor/bin/hw/android.hardware.camera.provider@2.4-external-service "
+               "2>/dev/null"],
      None),
     ("Camera provider binder service",
-      ["shell", "sh", "-c", "service list | grep -i 'camera.provider' || "
-                            "echo 'no camera provider service'"],
+      ["shell", "service check android.hardware.camera.provider.ICameraProvider/external/0 "
+                "|| echo 'no camera provider service'"],
       None),
     ("Camera provider process",
-     ["shell", "sh", "-c", "getprop init.svc.vendor.camera-external; "
-                           "ps -A | grep -i camera || echo 'no camera process'"],
+     ["shell", "getprop init.svc.vendor.camera-external; "
+               "ps -A | grep -i camera || echo 'no camera process'"],
      None),
     ("Loopback node and its format",
-     ["shell", "sh", "-c", "ls -l /dev/video* 2>/dev/null || echo 'no video node'; "
-                           "cat /sys/module/v4l2loopback/version 2>/dev/null"],
+     ["shell", "ls -l /dev/video* 2>/dev/null || echo 'no video node'; "
+               "cat /sys/module/v4l2loopback/version 2>/dev/null || true"],
      None),
     ("Provider and camera service log",
      ["logcat", "-d", "-v", "epoch", "-s", "CameraHal:V", "androidbox-camera:V",

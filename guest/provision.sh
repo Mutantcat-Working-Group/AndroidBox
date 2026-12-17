@@ -12,6 +12,10 @@ if [[ $EUID != 0 ]] || ! systemd-detect-virt --vm --quiet; then
     exit 1
 fi
 source_dir=$(cd -- "$(dirname -- "$0")/.." && pwd)
+if [[ ! -f $source_dir/Makefile || ! -f $source_dir/androidbox.py ]]; then
+    echo "provision.sh: payload has no top-level Makefile/androidbox.py (packaging error)" >&2
+    exit 1
+fi
 
 apt-get update
 apt-get install -y make lxc python3 python3-dbus python3-gi python3-setuptools \
